@@ -12,5 +12,5 @@ Companion package, plugin, bridge, and compliance-pack registry for [`tinyjump`]
 - **Trust-mark gating (`REG-2`):** community PRs may only set `"trust": "community"`; maintainers promote packages to `"verified"` or `"official"`.
 - **Clean 2-space JSON:** keep `index/*.json` and `catalog.json` formatted cleanly (2-space indentation, sorted/consistent keys, no trailing spaces).
 - **Parity across surfaces:** keep `index/*.json`, `catalog.json`, `README.md` (Available packages table), and `docs/index.html` in sync whenever packages are added or bumped.
-- **No built-in shadowing:** built-in modules (`tj:ai`, `tj:agent`, `tj:ask`, `tj:ui`, `tj:privacy`, `tj:consent`) live in `tinyjump`'s `tj-core` (`crates/tj-core/src/modules.rs`) and must never be shadowed here.
+- **No built-in shadowing:** built-in modules (`tj:ai`, `tj:agent`, `tj:ask`, `tj:approve`, `tj:ui`, `tj:privacy`, `tj:consent`) live in `tinyjump`'s `tj-core` (`crates/tj-core/src/modules.rs`) and must never be shadowed here.
 - **Permission parity:** every `fetch()`, `plugin()`, `@pii(...)`, and device capability (`camera`, `microphone`, `location`, `files`, `notifications`) must be declared under `permissions` in `index/<name>.json` and `catalog.json`.
