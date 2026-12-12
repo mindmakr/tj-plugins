@@ -52,7 +52,21 @@ Run `tj check app.tj --min-trust verified` in CI to verify every locked package'
 | `gdpr-eu` | `compliance-pack` | Official | Sample EU GDPR compliance pack for `tj check --compliance` and `tj serve --compliance` |
 | `pdpl-sa` | `compliance-pack` | Official | Sample Saudi Arabia PDPL compliance pack for `tj check --compliance` and `tj serve --compliance` |
 
-Built-in modules (`tj:ai`, `tj:agent`, `tj:ask`, `tj:approve`, `tj:ui`, `tj:privacy`, `tj:consent`) ship directly inside `tj-core` and cannot be shadowed in this index. A machine-readable summary index lives at [`catalog.json`](catalog.json).
+A machine-readable summary index lives at [`catalog.json`](catalog.json).
+
+## Built into tinyjump
+
+These modules ship inside the runtime, so there is nothing to install: import one and use it, such as `import { ask } from "tj:ask"`. Their names cannot be used by packages here. The site lists them from `builtIn` in [`catalog.json`](catalog.json).
+
+| Module | Summary | |
+|---|---|---|
+| `tj:ask` | Ask a person or agent a question with a time limit, or tell people something | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/ask-tell.md) |
+| `tj:approve` | An AI agent's action waits for a person's yes, then runs with the rights of the person it works for | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/plugins.md#approvals) |
+| `tj:agent` | AI agents that act under the same access rules as people | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/plugins.md#the-agent-loop-as-a-plugin-and-a-library) |
+| `tj:ai` | Claude, OpenAI, Gemini or a local model | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/plugins.md#the-apps-side) |
+| `tj:ui` | Form fields, notices and actions | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/language.md#ui) |
+| `tj:privacy` | Export or erase everything held about a person | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/privacy.md#from-app-code-tjprivacy) |
+| `tj:consent` | Record consent and check it before use | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/compliance.md#consent) |
 
 ## Trust marks
 

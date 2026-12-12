@@ -181,5 +181,49 @@
         "device": []
       }
     }
+  ],
+  "builtIn": [
+    {
+      "name": "ask",
+      "summary": "Ask a person or agent a question with a time limit, or tell people something",
+      "imports": "ask, tell",
+      "docs": "docs/ask-tell.md"
+    },
+    {
+      "name": "approve",
+      "summary": "An AI agent's action waits for a person's yes, then runs with the rights of the person it works for",
+      "imports": "withApproval",
+      "docs": "docs/plugins.md#approvals"
+    },
+    {
+      "name": "agent",
+      "summary": "AI agents that act under the same access rules as people",
+      "imports": "act",
+      "docs": "docs/plugins.md#the-agent-loop-as-a-plugin-and-a-library"
+    },
+    {
+      "name": "ai",
+      "summary": "Claude, OpenAI, Gemini or a local model",
+      "imports": "complete",
+      "docs": "docs/plugins.md#the-apps-side"
+    },
+    {
+      "name": "ui",
+      "summary": "Form fields, notices and actions",
+      "imports": "Field, Form, Notice",
+      "docs": "docs/language.md#ui"
+    },
+    {
+      "name": "privacy",
+      "summary": "Export or erase everything held about a person",
+      "imports": "exportData, erase",
+      "docs": "docs/privacy.md#from-app-code-tjprivacy"
+    },
+    {
+      "name": "consent",
+      "summary": "Record consent and check it before use",
+      "imports": "Consent, consented",
+      "docs": "docs/compliance.md#consent"
+    }
   ]
 }

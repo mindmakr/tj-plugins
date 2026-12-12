@@ -825,7 +825,6 @@
         <a href="#why-it-is">Why it is</a>
         <a href="#trust">Trust &amp; review</a>
         <a href="#publish">Publish &amp; bridge</a>
-        <a href="https://mindmakr.github.io/tinyjump/">tinyjump</a>
       </nav>
       <div class="nav-actions">
         <a class="btn sm" href="https://mindmakr.github.io/tinyjump/">tinyjump</a>
@@ -919,7 +918,7 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
         <div class="sec-head" style="margin-bottom:26px;">
           <div class="kicker"><span class="num-pill">LIVE</span> Searchable Catalog</div>
           <h2>Install with one command. Inspect every permission first.</h2>
-          <p class="sec-sub">Loaded directly from <code>mindmakr/tj-plugins/catalog.json</code> — the exact index queried by <code>tj search</code>, <code>tj info</code>, and <code>tj add</code>.</p>
+          <p class="sec-sub">Loaded directly from <code>mindmakr/tj-plugins/catalog.json</code> — the exact index queried by <code>tj search</code>, <code>tj info</code>, and <code>tj add</code>. Modules marked <strong>built-in</strong> come with tinyjump: import them, there is nothing to install. See <a href="https://mindmakr.github.io/tinyjump/#coming">what is coming next</a>.</p>
         </div>
 
         <div class="catalog-shell">
@@ -930,7 +929,7 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
             </div>
             <div class="pills" id="trusts" role="group" aria-label="Filter by trust mark"></div>
           </div>
-          <div class="filter-row">
+          <div class="filter-row" id="built-in" style="scroll-margin-top:84px;">
             <div class="pills" id="kinds" role="group" aria-label="Filter by package kind"></div>
           </div>
         </div>
@@ -941,41 +940,6 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
         </div>
 
         <div class="pkg-grid" id="list" aria-live="polite"></div>
-
-        <div class="sec-head" id="built-in" style="margin:44px 0 20px;">
-          <h2>Already in tinyjump. Nothing to install.</h2>
-          <p class="sec-sub">These come with the runtime, so they are not in the catalog above. Import one, such as <code>import { ask } from "tj:ask"</code>, and only apps that use it run it. See <a href="https://mindmakr.github.io/tinyjump/#coming">what is coming next</a>.</p>
-        </div>
-        <div class="grid-3">
-          <div class="card">
-            <h3><code>tj:ui</code></h3>
-            <p>Form fields, notices and actions</p>
-          </div>
-          <div class="card">
-            <h3><code>tj:ai</code></h3>
-            <p>Claude, OpenAI, Gemini or a local model</p>
-          </div>
-          <div class="card">
-            <h3><code>tj:agent</code></h3>
-            <p>AI agents that act under the same access rules as people</p>
-          </div>
-          <div class="card">
-            <h3><code>tj:ask</code></h3>
-            <p>Ask a person or agent a question with a time limit, or tell people something. <a href="https://github.com/mindmakr/tinyjump/blob/main/docs/ask-tell.md">Docs</a></p>
-          </div>
-          <div class="card">
-            <h3><code>tj:approve</code></h3>
-            <p><strong>New.</strong> An AI agent's action waits for a person's yes, then runs with the rights of the person it works for. <a href="https://github.com/mindmakr/tinyjump/blob/main/docs/plugins.md#approvals">Docs</a></p>
-          </div>
-          <div class="card">
-            <h3><code>tj:privacy</code></h3>
-            <p>Export or erase everything held about a person</p>
-          </div>
-          <div class="card">
-            <h3><code>tj:consent</code></h3>
-            <p>Record consent and check it before use</p>
-          </div>
-        </div>
       </div>
     </section>
 
@@ -1321,11 +1285,14 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
       // Live catalog logic
       var CATALOG_URL = "https://raw.githubusercontent.com/mindmakr/tj-plugins/main/catalog.json";
       var REPO_URL = "https://github.com/mindmakr/tj-plugins";
-      var KINDS = ["all", "library", "device-plugin", "compliance-pack", "bridge", "plugin", "port"];
+      var DOCS_URL = "https://github.com/mindmakr/tinyjump/blob/main/";
+      var KINDS = ["all", "built-in", "library", "device-plugin", "compliance-pack", "bridge", "plugin", "port"];
       var TRUSTS = ["all", "official", "verified", "community"];
-      var activeKind = "all";
+      var activeKind = location.hash === "#built-in" ? "built-in" : "all";
       var activeTrust = "all";
+      // Everything listed: the modules built into tinyjump, then the packages to install.
       var packages = [];
+      var builtInCount = 0;
 
       var qInput = document.getElementById("q");
       var kindsEl = document.getElementById("kinds");
@@ -1410,11 +1377,11 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
               if (Array.isArray(pkg.permissions[k])) permWords = permWords.concat(pkg.permissions[k]);
             });
           }
-          var hay = [pkg.name, pkg.kind, pkg.trust, pkg.publisher, pkg.summary].concat(permWords).join(" ").toLowerCase();
+          var hay = ["tj:" + pkg.name, pkg.kind, pkg.trust, pkg.publisher, pkg.summary, pkg.imports].concat(permWords).join(" ").toLowerCase();
           return hay.indexOf(q) !== -1;
         });
 
-        statusEl.textContent = "Showing " + filtered.length + " of " + packages.length + " audited packages";
+        statusEl.textContent = "Showing " + filtered.length + " of " + packages.length + " (" + builtInCount + " built in, " + (packages.length - builtInCount) + " audited packages to install)";
         while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
 
         if (filtered.length === 0) {
@@ -1438,7 +1405,7 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
           nameEl.appendChild(el("span", "ns", "tj:"));
           nameEl.appendChild(document.createTextNode(pkg.name));
           titleWrap.appendChild(nameEl);
-          titleWrap.appendChild(el("span", "pkg-ver", "v" + pkg.version));
+          if (pkg.version) titleWrap.appendChild(el("span", "pkg-ver", "v" + pkg.version));
           top.appendChild(titleWrap);
 
           var badges = el("div", "badges");
@@ -1452,10 +1419,16 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
           card.appendChild(el("p", "pkg-summary", pkg.summary || "No summary provided."));
 
           var perms = el("div", "perm-chips");
-          appendPermissionChips(perms, pkg.permissions);
+          if (pkg.kind === "built-in") {
+            perms.appendChild(el("span", "perm-chip pure", "✓ comes with tinyjump · nothing to install"));
+          } else {
+            appendPermissionChips(perms, pkg.permissions);
+          }
           card.appendChild(perms);
 
-          var cmd = "tj add " + pkg.name;
+          var cmd = pkg.kind === "built-in"
+            ? "import { " + pkg.imports + " } from \"tj:" + pkg.name + "\""
+            : "tj add " + pkg.name;
           var cmdRow = el("div", "cmd-row");
           cmdRow.appendChild(el("code", "", cmd));
           var btn = el("button", "copy-btn", "Copy");
@@ -1473,14 +1446,23 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
 
           var foot = el("div", "pkg-foot");
           var links = el("div", "pkg-links");
-          var mfLink = el("a", "", "Manifest");
-          mfLink.href = REPO_URL + "/blob/main/index/" + encodeURIComponent(pkg.name) + ".json";
-          links.appendChild(mfLink);
-          var rawLink = el("a", "", "Raw JSON");
-          rawLink.href = "https://raw.githubusercontent.com/mindmakr/tj-plugins/main/index/" + encodeURIComponent(pkg.name) + ".json";
-          links.appendChild(rawLink);
+          if (pkg.kind === "built-in") {
+            var docsLink = el("a", "", "Docs");
+            docsLink.href = DOCS_URL + pkg.docs;
+            links.appendChild(docsLink);
+            var srcLink = el("a", "", "Source");
+            srcLink.href = DOCS_URL + "plugins/" + encodeURIComponent(pkg.name) + "/plugin.tj";
+            links.appendChild(srcLink);
+          } else {
+            var mfLink = el("a", "", "Manifest");
+            mfLink.href = REPO_URL + "/blob/main/index/" + encodeURIComponent(pkg.name) + ".json";
+            links.appendChild(mfLink);
+            var rawLink = el("a", "", "Raw JSON");
+            rawLink.href = "https://raw.githubusercontent.com/mindmakr/tj-plugins/main/index/" + encodeURIComponent(pkg.name) + ".json";
+            links.appendChild(rawLink);
+          }
           foot.appendChild(links);
-          foot.appendChild(el("span", "", (pkg.license || "MIT") + " · @" + (pkg.publisher || "community")));
+          foot.appendChild(el("span", "", (pkg.kind === "built-in" ? "in tinyjump" : pkg.license || "MIT") + " · @" + (pkg.publisher || "community")));
           card.appendChild(foot);
 
           listEl.appendChild(card);
@@ -1500,14 +1482,17 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
       loadCatalog(CATALOG_URL)
         .catch(function () { return loadCatalog("../catalog.json"); })
         .then(function (data) {
-          packages = Array.isArray(data.packages) ? data.packages : [];
-          if (statTotal) statTotal.textContent = String(packages.length);
+          var installable = Array.isArray(data.packages) ? data.packages : [];
+          var builtIn = (Array.isArray(data.builtIn) ? data.builtIn : []).map(function (m) {
+            return { name: m.name, summary: m.summary, imports: m.imports, docs: m.docs, kind: "built-in", trust: "official", publisher: "mindmakr" };
+          });
+          builtInCount = builtIn.length;
+          packages = builtIn.concat(installable);
+          if (statTotal) statTotal.textContent = String(installable.length);
           if (statOfficial) {
-            var off = 0;
-            for (var i = 0; i < packages.length; i++) {
-              if (String(packages[i].trust || "").toLowerCase() === "official") off++;
-            }
-            statOfficial.textContent = String(off);
+            statOfficial.textContent = String(installable.filter(function (p) {
+              return String(p.trust || "").toLowerCase() === "official";
+            }).length);
           }
           renderPills();
           render();
