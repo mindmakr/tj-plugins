@@ -52,7 +52,7 @@ Run `tj check app.tj --min-trust verified` in CI to verify every locked package'
 | `gdpr-eu` | `compliance-pack` | Official | Sample EU GDPR compliance pack for `tj check --compliance` and `tj serve --compliance` |
 | `pdpl-sa` | `compliance-pack` | Official | Sample Saudi Arabia PDPL compliance pack for `tj check --compliance` and `tj serve --compliance` |
 
-Built-in modules (`tj:ai`, `tj:agent`, `tj:ui`, `tj:privacy`, `tj:consent`) ship directly inside `tj-core` and cannot be shadowed in this index. A machine-readable summary index lives at [`catalog.json`](catalog.json).
+Built-in modules (`tj:ai`, `tj:agent`, `tj:ask`, `tj:ui`, `tj:privacy`, `tj:consent`) ship directly inside `tj-core` and cannot be shadowed in this index. A machine-readable summary index lives at [`catalog.json`](catalog.json).
 
 ## Trust marks
 

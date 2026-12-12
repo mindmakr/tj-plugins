@@ -941,6 +941,37 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
         </div>
 
         <div class="pkg-grid" id="list" aria-live="polite"></div>
+
+        <div class="sec-head" id="built-in" style="margin:44px 0 20px;">
+          <h2>Already in tinyjump. Nothing to install.</h2>
+          <p class="sec-sub">These come with the runtime, so they are not in the catalog above. Import one, such as <code>import { ask } from "tj:ask"</code>, and only apps that use it run it. See <a href="https://mindmakr.github.io/tinyjump/#coming">what is coming next</a>.</p>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <h3><code>tj:ui</code></h3>
+            <p>Form fields, notices and actions</p>
+          </div>
+          <div class="card">
+            <h3><code>tj:ai</code></h3>
+            <p>Claude, OpenAI, Gemini or a local model</p>
+          </div>
+          <div class="card">
+            <h3><code>tj:agent</code></h3>
+            <p>AI agents that act under the same access rules as people</p>
+          </div>
+          <div class="card">
+            <h3><code>tj:ask</code></h3>
+            <p><strong>New.</strong> Ask a person or agent a question with a time limit, or tell people something. <a href="https://github.com/mindmakr/tinyjump/blob/main/docs/ask-tell.md">Docs</a></p>
+          </div>
+          <div class="card">
+            <h3><code>tj:privacy</code></h3>
+            <p>Export or erase everything held about a person</p>
+          </div>
+          <div class="card">
+            <h3><code>tj:consent</code></h3>
+            <p>Record consent and check it before use</p>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1190,7 +1221,7 @@ $ <span class="k">tj check</span> app.tj --min-trust verified \
           <div class="card">
             <h3>Sigstore &amp; SLSA Provenance</h3>
             <p>Cryptographically signed releases and build provenance attestations layered on top of today's commit and SHA-256 pinning.</p>
-            <div class="card-meta">Next · Supply chain</div>
+            <div class="card-meta">Later · Supply chain</div>
           </div>
           <div class="card">
             <h3>Regional Compliance Packs</h3>
