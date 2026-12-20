@@ -1,0 +1,60 @@
+// tj:duckdb — opt-in server analytics & Parquet export plugin (local DuckDB or DuckDB 2.0 Quack).
+// Runs out-of-process as a stdio MCP server (0 bytes added to tj-core, WASM, Android, or iOS).
+// Call from @server objects; pass caller identity as bound SQL parameters (`$1`, `$2`, ...).
+
+/// Tabular query result with column names and row arrays.
+export type QueryResult = {
+  columns: string[],
+  rows: any[][],
+  truncated: boolean,
+}
+
+/// Object-mapped query result where each row is a record keyed by column name.
+export type QueryObjectsResult = {
+  columns: string[],
+  rows: any[],
+  truncated: boolean,
+}
+
+/// Result of a write statement (`exec`) or Parquet export (`exportParquet`).
+export type ExecResult = {
+  ok: boolean,
+  affected: number,
+}
+
+/// Column metadata returned by `tables()`.
+export type ColumnInfo = {
+  name: string,
+  type: string,
+}
+
+/// Table schema summary returned by `tables()`.
+export type TableInfo = {
+  name: string,
+  columns: ColumnInfo[],
+}
+
+/// Runs a read-only parameterized SQL query and returns rows as positional arrays.
+export async function query(sql: string, params: any[] = []): Promise<QueryResult> {
+  return await plugin("duckdb", "query", { sql, params })
+}
+
+/// Runs a read-only parameterized SQL query and returns rows as JSON objects.
+export async function queryObjects(sql: string, params: any[] = []): Promise<QueryObjectsResult> {
+  return await plugin("duckdb", "queryObjects", { sql, params })
+}
+
+/// Executes a parameterized write statement when `DUCKDB_ALLOW_WRITE=1` is set on the plugin.
+export async function exec(sql: string, params: any[] = []): Promise<ExecResult> {
+  return await plugin("duckdb", "exec", { sql, params })
+}
+
+/// Exports the result of a read-only parameterized query to a `.parquet` file inside `DUCKDB_EXPORT_DIR`.
+export async function exportParquet(sql: string, path: string, params: any[] = []): Promise<ExecResult> {
+  return await plugin("duckdb", "exportParquet", { sql, path, params })
+}
+
+/// Lists tables and their columns in the active DuckDB schema.
+export async function tables(): Promise<TableInfo[]> {
+  return await plugin("duckdb", "tables", {})
+}
