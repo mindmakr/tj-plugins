@@ -77,6 +77,21 @@
       }
     },
     {
+      "name": "geo",
+      "kind": "library",
+      "version": "1.0.0",
+      "trust": "official",
+      "license": "MIT",
+      "publisher": "mindmakr",
+      "summary": "Deterministic geospatial math helpers (distanceMeters, pointInPolygon) for server and device code",
+      "permissions": {
+        "network": [],
+        "plugins": [],
+        "pii": [],
+        "device": []
+      }
+    },
+    {
       "name": "location",
       "kind": "device-plugin",
       "version": "1.0.0",
@@ -202,6 +217,18 @@
       "name": "ask",
       "summary": "Ask a person or agent a question with a time limit, or tell people something",
       "imports": "ask, tell",
+      "docs": "docs/ask-tell.md"
+    },
+    {
+      "name": "ask-ui",
+      "summary": "Opt-in UI presenter and structured composer for tj:ask",
+      "imports": "AskPresenter, TellComposer",
+      "docs": "docs/ask-tell.md"
+    },
+    {
+      "name": "device",
+      "summary": "Opt-in host attribute providers (location, QR/barcode) for tj:ask and tj:ask-ui",
+      "imports": "deviceProviders, captureLocation, scanQr",
       "docs": "docs/ask-tell.md"
     },
     {

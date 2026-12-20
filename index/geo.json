@@ -1,0 +1,18 @@
+{
+  "name": "geo",
+  "kind": "library",
+  "version": "1.0.0",
+  "trust": "official",
+  "source": "https://github.com/mindmakr/tj-plugins",
+  "entry": "packages/geo/plugin.tj",
+  "commit": "8018da00b400efa6b9534edd5c7ee60d3243a469",
+  "sha256": "bb1ea81dff1592be8054106e47bc81e8a2a883f01a6f9fda7837297931636c19",
+  "license": "MIT",
+  "publisher": "mindmakr",
+  "permissions": {
+    "network": [],
+    "plugins": [],
+    "pii": [],
+    "device": []
+  }
+}

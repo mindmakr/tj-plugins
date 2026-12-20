@@ -43,6 +43,7 @@ Run `tj check app.tj --min-trust verified` in CI to verify every locked package'
 | `slug` | `library` | Official | Clean URL-safe ASCII slug helpers (`slugify`, `slugifyMax`) |
 | `csv` | `library` | Official | RFC 4180 CSV parser and serializer (`parseCsv`, `toCsv`) |
 | `duckdb` | `plugin` | Official | Opt-in DuckDB & DuckDB 2.0 Quack analytics/Parquet server plugin (`query`, `queryObjects`, `exec`, `exportParquet`, `tables`) with Python MCP server and HMAC webhook sink |
+| `geo` | `library` | Official | Deterministic geospatial math helpers (`distanceMeters`, `pointInPolygon`) for server and device code |
 | `validate` | `library` | Official | Deterministic validators (`isEmail`, `isPhone`, `isUuid`, `isHttpsUrl`, `isIban`) |
 | `whiteboard` | `library` | Official | Collaborative drawing board helpers (`PALETTE`, `isHexColor`, `clampWidth`, `strokeKey`, `validateStrokePoints`) for `<Native name="Whiteboard" />` |
 | `camera` | `device-plugin` | Official | Opt-in JPEG photo capture (`capture`) across Web, Android, and iOS |
@@ -62,6 +63,8 @@ These modules ship inside the runtime, so there is nothing to install: import on
 | Module | Summary | |
 |---|---|---|
 | `tj:ask` | Ask a person or agent a question with a time limit, or tell people something | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/ask-tell.md) |
+| `tj:ask-ui` | Opt-in UI presenter and structured composer for `tj:ask` | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/ask-tell.md) |
+| `tj:device` | Opt-in host attribute providers (`location`, `qr`) for `tj:ask` and `tj:ask-ui` | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/ask-tell.md) |
 | `tj:approve` | An AI agent's action waits for a person's yes, then runs with the rights of the person it works for | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/plugins.md#approvals) |
 | `tj:agent` | AI agents that act under the same access rules as people | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/plugins.md#the-agent-loop-as-a-plugin-and-a-library) |
 | `tj:ai` | Claude, OpenAI, Gemini or a local model | [Docs](https://github.com/mindmakr/tinyjump/blob/main/docs/plugins.md#the-apps-side) |
