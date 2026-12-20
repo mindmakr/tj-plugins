@@ -42,6 +42,7 @@ Run `tj check app.tj --min-trust verified` in CI to verify every locked package'
 | `money` | `library` | Official | Integer minor-unit currency arithmetic (`toMinor`, `fromMinor`, `splitMinor`, `formatMinor`) |
 | `slug` | `library` | Official | Clean URL-safe ASCII slug helpers (`slugify`, `slugifyMax`) |
 | `csv` | `library` | Official | RFC 4180 CSV parser and serializer (`parseCsv`, `toCsv`) |
+| `duckdb` | `plugin` | Official | Opt-in DuckDB & DuckDB 2.0 Quack analytics/Parquet server plugin (`query`, `queryObjects`, `exec`, `exportParquet`, `tables`) with Python MCP server and HMAC webhook sink |
 | `validate` | `library` | Official | Deterministic validators (`isEmail`, `isPhone`, `isUuid`, `isHttpsUrl`, `isIban`) |
 | `whiteboard` | `library` | Official | Collaborative drawing board helpers (`PALETTE`, `isHexColor`, `clampWidth`, `strokeKey`, `validateStrokePoints`) for `<Native name="Whiteboard" />` |
 | `camera` | `device-plugin` | Official | Opt-in JPEG photo capture (`capture`) across Web, Android, and iOS |

@@ -32,6 +32,21 @@
       }
     },
     {
+      "name": "duckdb",
+      "kind": "plugin",
+      "version": "1.0.0",
+      "trust": "official",
+      "license": "MIT",
+      "publisher": "mindmakr",
+      "summary": "Opt-in DuckDB & DuckDB 2.0 Quack analytics/Parquet server plugin (query, queryObjects, exec, exportParquet, tables) with Python MCP server and HMAC webhook sink",
+      "permissions": {
+        "network": [],
+        "plugins": ["duckdb"],
+        "pii": [],
+        "device": []
+      }
+    },
+    {
       "name": "files",
       "kind": "device-plugin",
       "version": "1.0.0",

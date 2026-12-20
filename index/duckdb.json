@@ -1,0 +1,20 @@
+{
+  "name": "duckdb",
+  "kind": "plugin",
+  "version": "1.0.0",
+  "trust": "official",
+  "source": "https://github.com/mindmakr/tj-plugins",
+  "entry": "packages/duckdb/plugin.tj",
+  "commit": "7731321d498b2d4292f221683f2252bf215c5437",
+  "sha256": "2fae01cfd1164f03d8a7f0b32ec3e7bd75c80ae8067e3e77c2dcb930d91bf577",
+  "license": "MIT",
+  "publisher": "mindmakr",
+  "permissions": {
+    "network": [],
+    "plugins": [
+      "duckdb"
+    ],
+    "pii": [],
+    "device": []
+  }
+}
