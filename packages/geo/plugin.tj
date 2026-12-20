@@ -1,0 +1,92 @@
+// Deterministic, zero-dependency geospatial math helpers for TinyJump apps.
+// Usable inside `@server` methods and device code with zero network or device permissions.
+// Coordinates use decimal degrees: latitude in [-90, 90], longitude in [-180, 180].
+// Polygon rings are `[lat, lng]` pairs (compatible with `[number, number][]` and `number[][]`).
+
+/// One `[lat, lng]` coordinate pair in decimal degrees.
+export type LatLng = number[]
+
+const EARTH_RADIUS_M = 6371008.8
+const DEG_TO_RAD = Math.PI / 180
+const EDGE_EPS = 1e-12
+
+function isFiniteNum(v: number): boolean {
+  return v !== null && v === v && v - v === 0
+}
+
+function checkCoord(lat: number, lng: number, latField: string, lngField: string) {
+  check(isFiniteNum(lat) && lat >= -90 && lat <= 90, latField, `${latField} must be a finite number between -90 and 90`)
+  check(isFiniteNum(lng) && lng >= -180 && lng <= 180, lngField, `${lngField} must be a finite number between -180 and 180`)
+}
+
+function onSegment(lat: number, lng: number, aLat: number, aLng: number, bLat: number, bLng: number): boolean {
+  const dLat = bLat - aLat
+  const dLng = bLng - aLng
+  const len = Math.sqrt(dLat * dLat + dLng * dLng)
+  if (len <= EDGE_EPS) {
+    return Math.abs(lat - aLat) <= EDGE_EPS && Math.abs(lng - aLng) <= EDGE_EPS
+  }
+  const cross = (lat - aLat) * dLng - (lng - aLng) * dLat
+  if (Math.abs(cross) > EDGE_EPS * len) {
+    return false
+  }
+  const minLat = aLat < bLat ? aLat : bLat
+  const maxLat = aLat > bLat ? aLat : bLat
+  const minLng = aLng < bLng ? aLng : bLng
+  const maxLng = aLng > bLng ? aLng : bLng
+  return lat >= minLat - EDGE_EPS && lat <= maxLat + EDGE_EPS && lng >= minLng - EDGE_EPS && lng <= maxLng + EDGE_EPS
+}
+
+/// Great-circle distance in meters between two WGS-84 coordinates using the Haversine formula.
+export function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  checkCoord(lat1, lng1, "lat1", "lng1")
+  checkCoord(lat2, lng2, "lat2", "lng2")
+  const dLat = (lat2 - lat1) * DEG_TO_RAD
+  const dLng = (lng2 - lng1) * DEG_TO_RAD
+  const rLat1 = lat1 * DEG_TO_RAD
+  const rLat2 = lat2 * DEG_TO_RAD
+  const sinHalfLat = Math.sin(dLat / 2)
+  const sinHalfLng = Math.sin(dLng / 2)
+  const raw = sinHalfLat * sinHalfLat + Math.cos(rLat1) * Math.cos(rLat2) * sinHalfLng * sinHalfLng
+  const a = raw < 0 ? 0 : (raw > 1 ? 1 : raw)
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+  return EARTH_RADIUS_M * c
+}
+
+/// Returns true if `(lat, lng)` lies inside or on the boundary of the polygon `ring`.
+/// `ring` is an array of `[lat, lng]` vertices (open or closed rings are both accepted).
+export function pointInPolygon(lat: number, lng: number, ring: number[][]): boolean {
+  checkCoord(lat, lng, "lat", "lng")
+  if (ring === null || ring.length < 3) {
+    return false
+  }
+  for (let i = 0; i < ring.length; i++) {
+    const p = ring[i]
+    check(p !== null && p.length >= 2, "ring", `ring[${i}] must be a [lat, lng] pair`)
+    checkCoord(p[0], p[1], "ring", "ring")
+  }
+  let n = ring.length
+  const first = ring[0]
+  while (n > 1 && ring[n - 1][0] === first[0] && ring[n - 1][1] === first[1]) {
+    n = n - 1
+  }
+  if (n < 3) {
+    return false
+  }
+  let inside = false
+  let j = n - 1
+  for (let i = 0; i < n; i++) {
+    const aLat = ring[i][0]
+    const aLng = ring[i][1]
+    const bLat = ring[j][0]
+    const bLng = ring[j][1]
+    if (onSegment(lat, lng, aLat, aLng, bLat, bLng)) {
+      return true
+    }
+    if (((aLat > lat) !== (bLat > lat)) && (lng < ((bLng - aLng) * (lat - aLat)) / (bLat - aLat) + aLng)) {
+      inside = !inside
+    }
+    j = i
+  }
+  return inside
+}
