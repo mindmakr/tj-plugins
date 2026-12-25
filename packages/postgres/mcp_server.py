@@ -20,7 +20,7 @@ import re
 import sys
 import uuid
 from typing import Any, Callable, Mapping
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ALLOWED_READ_KEYWORDS = frozenset(
     {
@@ -57,6 +57,15 @@ FORBIDDEN_READ_TOKENS = frozenset(
         "PG_READ_FILE",
         "PG_READ_BINARY_FILE",
         "PG_LS_DIR",
+        "PG_STAT_FILE",
+        "PG_LS_WALDIR",
+        "PG_LS_LOGDIR",
+        "PG_LS_TMPDIR",
+        "PG_RELOAD_CONF",
+        "QUERY_TO_XML",
+        "DBLINK",
+        "DBLINK_EXEC",
+        "DBLINK_CONNECT",
     }
 )
 
@@ -85,7 +94,7 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$")
 PLACEHOLDER_RE = re.compile(r"\$([1-9][0-9]*)")
 WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -137,6 +146,8 @@ def _scan_postgres_sql(
     in_line_comment = False
     block_depth = 0
     dollar_tag: str | None = None
+    double_buf: list[str] = []
+    saw_dollar_quote = False
     min_paren_depth = 0
 
     def emit(text: str) -> None:
@@ -208,13 +219,17 @@ def _scan_postgres_sql(
             if ch == '"':
                 if nxt == '"':
                     emit('""')
+                    double_buf.append('"')
                     i += 2
                     continue
                 emit('"')
+                words.append("".join(double_buf).upper())
+                double_buf.clear()
                 in_double = False
                 i += 1
                 continue
             emit(ch)
+            double_buf.append(ch)
             i += 1
             continue
 
@@ -229,6 +244,8 @@ def _scan_postgres_sql(
             block_depth = 1
             i += 2
             continue
+        if ch in ("U", "u") and nxt == "&" and i + 2 < n and sql[i + 2] == '"' and (i == 0 or not _is_ident_char(sql[i - 1])):
+            raise ValueError('Unicode-escaped identifiers (U&"...") are not allowed')
         if ch in ("E", "e") and nxt == "'" and (i == 0 or not _is_ident_char(sql[i - 1])):
             emit(ch + "'")
             in_single = True
@@ -243,6 +260,7 @@ def _scan_postgres_sql(
             continue
         if ch == '"':
             emit('"')
+            double_buf.clear()
             in_double = True
             i += 1
             continue
@@ -253,6 +271,7 @@ def _scan_postgres_sql(
                 if prev_ok:
                     emit(tag)
                     dollar_tag = tag
+                    saw_dollar_quote = True
                     i += len(tag)
                     continue
             if translate_params:
@@ -289,14 +308,14 @@ def _scan_postgres_sql(
             emit(")")
             i += 1
             continue
-        if ch.isalpha() or ch == "_":
+        if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_":
             m = WORD_RE.match(sql, i)
-            assert m is not None
-            word = m.group(0)
-            words.append(word.upper())
-            emit(word)
-            i = m.end()
-            continue
+            if m is not None:
+                word = m.group(0)
+                words.append(word.upper())
+                emit(word)
+                i = m.end()
+                continue
         emit(ch)
         i += 1
 
@@ -310,7 +329,7 @@ def _scan_postgres_sql(
         raise ValueError("unterminated dollar-quoted string in SQL")
 
     final_depth = min_paren_depth if min_paren_depth < 0 else paren_depth
-    return "".join(out), expanded, semi_positions, words, final_depth
+    return "".join(out), expanded, semi_positions, words, final_depth, saw_dollar_quote
 
 
 def _split_single_statement(sql: str) -> tuple[str, list[str]]:
@@ -323,7 +342,7 @@ def _split_single_statement(sql: str) -> tuple[str, list[str]]:
     if not trimmed:
         raise ValueError("sql must not be empty")
 
-    _, _, semi_positions, words, _ = _scan_postgres_sql(trimmed)
+    _, _, semi_positions, words, _, _ = _scan_postgres_sql(trimmed)
     if len(semi_positions) > 1:
         raise ValueError("multi-statement SQL is not allowed")
     if semi_positions:
@@ -366,7 +385,7 @@ def translate_dollar_params(sql: str, params: list[Any]) -> tuple[str, list[Any]
     Handles `E'...'` escape strings, `$tag$...$tag$` dollar-quoting, nested block comments,
     identifier boundaries (preserving `foo$1`), and escapes `%` -> `%%` in all lexer states.
     """
-    pg_sql, expanded, _, _, _ = _scan_postgres_sql(sql, translate_params=True, params=params)
+    pg_sql, expanded, _, _, _, _ = _scan_postgres_sql(sql, translate_params=True, params=params)
     return pg_sql, expanded
 
 
@@ -381,11 +400,11 @@ def validate_postgres_url(url: str | None, allow_insecure: bool = False) -> str:
     if parsed.scheme not in ("postgres", "postgresql"):
         raise ValueError("POSTGRES_URL must start with postgres:// or postgresql://")
     authority = parsed.netloc.rsplit("@", 1)[-1]
-    if "," in authority:
+    if "," in unquote(authority):
         raise ValueError("multi-host POSTGRES_URL authorities are not allowed")
-    qs = parse_qs(parsed.query)
-    if any(k.lower() in ("host", "hostaddr") for k in qs):
-        raise ValueError("POSTGRES_URL must not override host via query parameters (host/hostaddr)")
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    if any(k.lower() in ("host", "hostaddr", "service", "servicefile", "passfile") for k in qs):
+        raise ValueError("POSTGRES_URL must not override host/service via query parameters")
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValueError("POSTGRES_URL must include a hostname")
@@ -446,7 +465,9 @@ def validate_where_expr(where_sql: Any) -> str:
     cleaned = where_sql.strip()
     if not cleaned:
         return ""
-    _, _, semi_positions, words, paren_depth = _scan_postgres_sql(cleaned)
+    _, _, semi_positions, words, paren_depth, saw_dollar_quote = _scan_postgres_sql(cleaned)
+    if saw_dollar_quote:
+        raise ValueError("whereSql must not contain dollar-quoted strings")
     if semi_positions:
         raise ValueError("whereSql must be a single boolean expression without ';'")
     if paren_depth != 0:
@@ -743,19 +764,18 @@ class PostgresMcpServer:
             if not isinstance(bound, list):
                 raise ValueError("params must be an array")
             pg_sql, pg_params = translate_dollar_params(stmt, bound)
-            for attempt in range(2):
-                con = self._conn()
-                try:
-                    with con.cursor() as cur:
-                        cur.execute(pg_sql, pg_params)
-                        rowcount = getattr(cur, "rowcount", 0)
-                        affected = int(rowcount) if isinstance(rowcount, int) and rowcount >= 0 else 0
-                    return {"ok": True, "affected": affected}
-                except Exception as exc:  # noqa: BLE001
-                    if attempt == 0 and _is_conn_error(exc):
-                        self._reset_conn()
-                        continue
-                    raise
+            con = self._conn()
+            try:
+                with con.cursor() as cur:
+                    cur.execute(pg_sql, pg_params)
+                    rowcount = getattr(cur, "rowcount", 0)
+                    affected = int(rowcount) if isinstance(rowcount, int) and rowcount >= 0 else 0
+                return {"ok": True, "affected": affected}
+            except Exception as exc:  # noqa: BLE001
+                # Never retry non-idempotent writes automatically; reset dead connection and re-raise.
+                if _is_conn_error(exc):
+                    self._reset_conn()
+                raise
 
         if name == "tables":
             schema = validate_identifier(args.get("schema", "public"), "schema")
@@ -811,7 +831,7 @@ class PostgresMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-postgres", "version": "1.0.1"},
+                    "serverInfo": {"name": "tinyjump-postgres", "version": "1.0.2"},
                 },
             }
 

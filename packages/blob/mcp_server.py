@@ -85,11 +85,11 @@ def validate_blob_key(key: Any, *, allow_empty: bool = False) -> str:
         if allow_empty:
             return ""
         raise ValueError("key must not be empty")
-    if key.endswith(META_SUFFIX):
+    if key.lower().endswith(META_SUFFIX):
         raise ValueError(f"key must not end with reserved suffix {META_SUFFIX!r}")
     parts = key.split("/")
-    if any(p in ("..", ".") or p == "" for p in parts):
-        raise ValueError("key must not contain empty, '.', or '..' path segments")
+    if any(p in ("..", ".") or p == "" or p.startswith(".tj-blob-") for p in parts):
+        raise ValueError("key must not contain empty, '.', '..', or reserved '.tj-blob-' path segments")
     return key
 
 
@@ -115,7 +115,11 @@ def apply_prefix(prefix: str, key: str, *, allow_empty: bool = False) -> str:
 def validate_content_type(ct: Any) -> str:
     if ct is None or ct == "":
         return "application/octet-stream"
-    if not isinstance(ct, str) or "\r" in ct or "\n" in ct or not SAFE_CONTENT_TYPE_RE.match(ct.strip()):
+    if (
+        not isinstance(ct, str)
+        or any(ord(c) < 32 or ord(c) == 127 for c in ct)
+        or not SAFE_CONTENT_TYPE_RE.match(ct.strip())
+    ):
         raise ValueError(f"invalid contentType: {ct!r}")
     return _canonical_header_value(ct)
 
@@ -145,6 +149,10 @@ def parse_max_bytes(raw: str | None) -> int:
 
 def validate_endpoint(url: str, allow_insecure: bool = False) -> urllib.parse.ParseResult:
     cleaned = url.strip().rstrip("/")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise ValueError("BLOB_ENDPOINT must not contain whitespace or control characters")
+    if "?" in cleaned or "#" in cleaned:
+        raise ValueError("BLOB_ENDPOINT must not contain query strings or fragments")
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme not in ("https", "http"):
         raise ValueError("BLOB_ENDPOINT must start with https:// (or http:// for loopback)")
@@ -460,7 +468,7 @@ class LocalBlobBackend:
         items: list[dict[str, Any]] = []
         truncated = False
         for p in sorted(self.root.rglob("*")):
-            if p.is_symlink() or not p.is_file() or p.name.endswith(META_SUFFIX):
+            if p.is_symlink() or not p.is_file() or p.name.lower().endswith(META_SUFFIX) or p.name.startswith(".tj-blob-"):
                 continue
             try:
                 resolved = p.resolve()
@@ -578,10 +586,10 @@ class S3BlobBackend:
         )
         try:
             with self._opener.open(req, timeout=30) as resp:
-                resp_headers = dict(resp.headers.items())
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 if method == "HEAD":
                     return b"", resp_headers
-                cl_raw = resp_headers.get("Content-Length") or resp_headers.get("content-length")
+                cl_raw = resp_headers.get("content-length")
                 if cl_raw is not None:
                     try:
                         if int(cl_raw) > max_response_bytes:
@@ -600,7 +608,7 @@ class S3BlobBackend:
     def put(self, key: str, data: bytes, content_type: str) -> dict[str, Any]:
         full_key = apply_prefix(self.prefix, key)
         _, headers = self._request("PUT", full_key, payload=data, content_type=content_type, max_response_bytes=65536)
-        etag = headers.get("ETag", headers.get("etag", "")).strip('"')
+        etag = headers.get("etag", "").strip('"')
         return {"key": key, "size": len(data), "etag": etag, "sha256": hashlib.sha256(data).hexdigest()}
 
     def get(self, key: str, max_bytes: int) -> dict[str, Any]:
@@ -608,7 +616,7 @@ class S3BlobBackend:
         data, headers = self._request("GET", full_key, max_response_bytes=max_bytes)
         return {
             "key": key,
-            "contentType": headers.get("Content-Type", headers.get("content-type", "application/octet-stream")),
+            "contentType": headers.get("content-type", "application/octet-stream"),
             "size": len(data),
             "base64": base64.b64encode(data).decode("ascii"),
             "sha256": hashlib.sha256(data).hexdigest(),
@@ -617,13 +625,13 @@ class S3BlobBackend:
     def head(self, key: str) -> dict[str, Any]:
         full_key = apply_prefix(self.prefix, key)
         _, headers = self._request("HEAD", full_key, max_response_bytes=0)
-        size = int(headers.get("Content-Length", headers.get("content-length", "0")) or "0")
+        size = int(headers.get("content-length", "0") or "0")
         return {
             "key": key,
             "size": size,
-            "contentType": headers.get("Content-Type", headers.get("content-type", "application/octet-stream")),
-            "etag": headers.get("ETag", headers.get("etag", "")).strip('"'),
-            "lastModified": headers.get("Last-Modified", headers.get("last-modified", "")),
+            "contentType": headers.get("content-type", "application/octet-stream"),
+            "etag": headers.get("etag", "").strip('"'),
+            "lastModified": headers.get("last-modified", ""),
         }
 
     def remove(self, key: str) -> bool:
@@ -775,6 +783,9 @@ class BlobMcpServer:
             raw_b64 = args.get("base64Data", "")
             if not isinstance(raw_b64, str):
                 raise ValueError("base64Data must be a string")
+            max_encoded = ((self.max_bytes + 2) // 3) * 4 + 4
+            if len(raw_b64.strip()) > max_encoded:
+                raise ValueError(f"base64Data exceeds BLOB_MAX_BYTES ({self.max_bytes} decoded bytes)")
             try:
                 data = base64.b64decode(raw_b64, validate=True)
             except Exception as exc:  # noqa: BLE001
@@ -829,7 +840,7 @@ class BlobMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-blob", "version": "1.0.1"},
+                    "serverInfo": {"name": "tinyjump-blob", "version": "1.0.2"},
                 },
             }
 

@@ -60,9 +60,18 @@ class BlobPluginTests(unittest.TestCase):
             "C:/x",
             "a\x00b",
             "docs/a.pdf.tjmeta.json",
+            "docs/a.pdf.TJMETA.JSON",
+            "docs/.tj-blob-tmp",
         ):
             with self.assertRaises(ValueError, msg=bad):
                 mcp_server.validate_blob_key(bad)
+
+        with self.assertRaises(ValueError):
+            mcp_server.validate_content_type("text/plain; charset=utf-8\x00")
+        with self.assertRaises(ValueError):
+            mcp_server.validate_endpoint("https://r2.example.com?foo=bar")
+        with self.assertRaises(ValueError):
+            mcp_server.validate_endpoint("https://r2.example.com#frag")
 
         self.assertEqual(mcp_server.validate_bucket_name("my-bucket.prod"), "my-bucket.prod")
         for bad_bucket in ("", "bad/bucket", "a..b", "bad?q=1", "x"):
@@ -203,9 +212,32 @@ class BlobPluginTests(unittest.TestCase):
                 srv.call_tool("getBase64", {"key": "docs/huge.bin"})
             big_path.unlink()
 
+            # Upfront base64 encoded length cap rejects oversized payloads before decoding.
+            oversized_b64 = base64.b64encode(b"q" * 100).decode("ascii")
+            with self.assertRaises(ValueError):
+                srv.call_tool("putBase64", {"key": "docs/too-big.bin", "base64Data": oversized_b64})
+
+            # Temp files `.tj-blob-*` are hidden from list().
+            tmp_file = Path(tmp) / "tenant-a" / "docs" / ".tj-blob-partial"
+            tmp_file.write_bytes(b"tmp")
             listed = srv.call_tool("list", {"prefix": "docs/", "limit": 10})
             self.assertEqual(len(listed["items"]), 1)
             self.assertEqual(listed["items"][0]["key"], "docs/hi.txt")
+            tmp_file.unlink()
+
+            # Symlink escape check (skip only if OS denies symlink creation).
+            with tempfile.TemporaryDirectory() as outside:
+                secret_file = Path(outside) / "secret.txt"
+                secret_file.write_bytes(b"topsecret")
+                link_path = Path(tmp) / "tenant-a" / "docs" / "link.txt"
+                try:
+                    link_path.symlink_to(secret_file)
+                except OSError:
+                    self.skipTest("OS does not permit creating symlinks without elevated privileges")
+                with self.assertRaises(ValueError):
+                    srv.call_tool("getBase64", {"key": "docs/link.txt"})
+                self.assertEqual(len(srv.call_tool("list", {"prefix": "docs/", "limit": 10})["items"]), 1)
+                link_path.unlink()
 
             presigned = srv.call_tool("presignGet", {"key": "docs/hi.txt", "expiresSecs": 120})
             self.assertEqual(presigned["method"], "GET")

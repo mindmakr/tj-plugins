@@ -228,6 +228,15 @@ class PostgresWebhookSink:
                                 [did, received_at, "changed", class_name, object_id, object_key, seq, None, payload_json],
                             )
                     else:
+                        if self.purge_on_delete:
+                            cur.execute(
+                                "SELECT deleted FROM tj_objects WHERE object_key = %s",
+                                [object_key],
+                            )
+                            obj_row = cur.fetchone()
+                            if obj_row is not None and bool(obj_row[0]):
+                                con.commit()
+                                return {"ok": True, "purged": True, "deliveryId": did}
                         event_name = payload.get("name")
                         event_name_str = str(event_name) if event_name is not None else None
                         cur.execute(
@@ -238,11 +247,19 @@ class PostgresWebhookSink:
                         )
                 con.commit()
                 return {"ok": True, "duplicate": False, "deliveryId": did}
-            except Exception:
+            except Exception as exc:
                 try:
                     con.rollback()
                 except Exception:  # noqa: BLE001
                     pass
+                if type(exc).__name__ in ("OperationalError", "InterfaceError", "BrokenPipeError", "ConnectionResetError"):
+                    self.con = None
+                    close = getattr(con, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:  # noqa: BLE001
+                            pass
                 raise
 
     def _upsert_object(
@@ -277,6 +294,8 @@ class PostgresWebhookSink:
 
 
 def make_handler(sink: PostgresWebhookSink, secret: bytes, max_age_secs: int) -> type[BaseHTTPRequestHandler]:
+    slots = threading.BoundedSemaphore(64)
+
     class Handler(BaseHTTPRequestHandler):
         timeout = HANDLER_TIMEOUT_SECS
 
@@ -298,40 +317,53 @@ def make_handler(sink: PostgresWebhookSink, secret: bytes, max_age_secs: int) ->
             if self.path.split("?", 1)[0] != "/webhooks/tinyjump":
                 self._send(404, {"error": "not found"})
                 return
-            length_hdr = self.headers.get("Content-Length", "0")
-            try:
-                length = int(length_hdr)
-            except ValueError:
-                self._send(400, {"error": "invalid Content-Length"})
-                return
-            if length < 0 or length > MAX_BODY_BYTES:
-                self._send(413, {"error": "body too large"})
-                return
-            raw_body = self.rfile.read(length)
-            try:
-                verify_signature(
-                    secret,
-                    self.headers.get("X-TinyJump-Timestamp"),
-                    self.headers.get("X-TinyJump-Signature"),
-                    raw_body,
-                    max_age_secs=max_age_secs,
-                )
-            except ValueError as exc:
-                self._send(401, {"error": str(exc)})
+            if not slots.acquire(blocking=False):
+                self._send(503, {"error": "busy"})
                 return
             try:
-                payload = json.loads(raw_body.decode("utf-8"))
-                if not isinstance(payload, dict):
-                    raise ValueError("webhook body must be a JSON object")
-                result = sink.ingest(self.headers.get("X-TinyJump-Delivery"), payload)
-            except ValueError as exc:
-                self._send(400, {"error": str(exc)})
-                return
-            except Exception as exc:  # noqa: BLE001
-                sys.stderr.write(f"[tj-postgres-sink] ingest error: {exc}\n")
-                self._send(500, {"error": "internal database error"})
-                return
-            self._send(200, result)
+                # Pre-validate timestamp replay window and signature format before allocating the body.
+                ts_hdr = (self.headers.get("X-TinyJump-Timestamp") or "").strip()
+                sig_hdr = (self.headers.get("X-TinyJump-Signature") or "").strip()
+                if (
+                    not ts_hdr
+                    or not ts_hdr.isascii()
+                    or not ts_hdr.isdigit()
+                    or abs(int(time.time()) - int(ts_hdr)) > max_age_secs
+                    or not sig_hdr.startswith("v1=")
+                    or not HEX64_RE.match(sig_hdr[3:])
+                ):
+                    self._send(401, {"error": "missing or invalid webhook authentication headers"})
+                    return
+                length_hdr = self.headers.get("Content-Length", "0")
+                try:
+                    length = int(length_hdr)
+                except ValueError:
+                    self._send(400, {"error": "invalid Content-Length"})
+                    return
+                if length < 0 or length > MAX_BODY_BYTES:
+                    self._send(413, {"error": "body too large"})
+                    return
+                raw_body = self.rfile.read(length)
+                try:
+                    verify_signature(secret, ts_hdr, sig_hdr, raw_body, max_age_secs=max_age_secs)
+                except ValueError as exc:
+                    self._send(401, {"error": str(exc)})
+                    return
+                try:
+                    payload = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("webhook body must be a JSON object")
+                    result = sink.ingest(self.headers.get("X-TinyJump-Delivery"), payload)
+                except ValueError as exc:
+                    self._send(400, {"error": str(exc)})
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    sys.stderr.write(f"[tj-postgres-sink] ingest error: {exc}\n")
+                    self._send(500, {"error": "internal database error"})
+                    return
+                self._send(200, result)
+            finally:
+                slots.release()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             sys.stderr.write(f"[tj-postgres-sink] {format % args}\n")

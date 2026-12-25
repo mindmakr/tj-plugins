@@ -83,9 +83,16 @@ class PostgresGuardTests(unittest.TestCase):
             "SELECT set_config('default_transaction_read_only', 'off', false)",
             "SELECT pg_terminate_backend(123)",
             r"SELECT E'\'' ; DROP TABLE users -- '",
+            "SELECT $§$'$§$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; --'",
+            'SELECT "pg_read_file"(\'/etc/passwd\')',
+            'SELECT "set_config"(\'statement_timeout\', \'0\', false)',
+            'SELECT U&"\\0070g_read_file"(\'/etc/passwd\')',
         ):
             with self.assertRaises(ValueError, msg=bad):
                 mcp_server.validate_read_only_sql(bad)
+
+        # Unicode identifiers must not crash with AssertionError.
+        self.assertEqual(mcp_server.validate_read_only_sql("SELECT é FROM t"), "SELECT é FROM t")
 
     def test_lexer_dollar_quotes_nested_comments_and_percent_escaping(self):
         # Dollar-quoted semicolons stay inside one statement.
@@ -131,6 +138,9 @@ class PostgresGuardTests(unittest.TestCase):
             "postgres://127.0.0.1/db?host=remote.example.com&sslmode=disable",
             "postgres://127.0.0.1/db?hostaddr=10.0.0.5",
             "postgres://127.0.0.1,remote.example.com/db",
+            "postgres://127.0.0.1%2Cremote.example.com/db",
+            "postgres://db.example.com/db?sslmode=require&sslmode=",
+            "postgres://127.0.0.1/db?service=evil",
         ):
             with self.assertRaises(ValueError, msg=bad):
                 mcp_server.validate_postgres_url(bad)
@@ -163,6 +173,7 @@ class PostgresGuardTests(unittest.TestCase):
             "true) UNION SELECT usename, 1.0, NULL FROM pg_shadow WHERE (true",
             "true)",
             "(SELECT 1) = 1",
+            "$§$'$§$ = '' OR (SELECT count(*) FROM pg_shadow) > 0",
         ):
             with self.assertRaises(ValueError, msg=bad_where):
                 mcp_server.build_vector_search_sql("chunks", "embedding", [1.0], where_sql=bad_where)
@@ -202,6 +213,41 @@ class PostgresGuardTests(unittest.TestCase):
         )
         self.assertTrue(err["result"]["isError"])
 
+    def test_exec_happy_path_no_retry_and_tables_and_query_objects(self):
+        class OperationalError(Exception):
+            pass
+
+        exec_calls = {"n": 0}
+
+        def fail_once():
+            c = FakeCursor()
+
+            def boom(sql, params=None):
+                if sql == "INSERT INTO items VALUES (%s)":
+                    exec_calls["n"] += 1
+                    raise OperationalError("network drop after commit")
+                c.executed.append((sql, list(params or [])))
+
+            c.execute = boom
+            return c
+
+        srv_fail = mcp_server.PostgresMcpServer(
+            env={"POSTGRES_ALLOW_WRITE": "1"},
+            connection=FakeConn(fail_once),
+            connect_fn=lambda env: FakeConn(fail_once),
+        )
+        with self.assertRaises(OperationalError):
+            srv_fail.call_tool("exec", {"sql": "INSERT INTO items VALUES ($1)", "params": [1]})
+        self.assertEqual(exec_calls["n"], 1, "non-idempotent exec must NOT auto-retry on transport error")
+
+        ok_conn = FakeConn(lambda: FakeCursor(rows=[["users", "id", "bigint"]], columns=["table_name", "column_name", "data_type"], rowcount=2))
+        srv_ok = mcp_server.PostgresMcpServer(env={"POSTGRES_ALLOW_WRITE": "1"}, connection=ok_conn)
+        self.assertEqual(srv_ok.call_tool("exec", {"sql": "UPDATE items SET n = $1", "params": [3]}), {"ok": True, "affected": 2})
+        self.assertEqual(srv_ok.call_tool("tables", {"schema": "public"}), [{"name": "users", "columns": [{"name": "id", "type": "bigint"}]}])
+        qo_conn = FakeConn(lambda: FakeCursor(rows=[["eu", 100]], columns=["region", "total"]))
+        srv_qo = mcp_server.PostgresMcpServer(env={}, connection=qo_conn)
+        self.assertEqual(srv_qo.call_tool("queryObjects", {"sql": "SELECT region, total FROM r"})["rows"], [{"region": "eu", "total": 100}])
+
     def test_webhook_hmac_and_transactional_ingest_plus_http(self):
         secret = b"0123456789abcdef0123456789abcdef"
         body = b'{"event":"changed","object":"Order/eu:1","seq":3,"state":{"amount":500}}'
@@ -213,6 +259,7 @@ class PostgresGuardTests(unittest.TestCase):
 
         deliveries: set[str] = set()
         objects: dict[str, int] = {}
+        deleted_map: dict[str, bool] = {}
         events: list[str] = []
         fail_next_event = {"on": False}
 
@@ -223,6 +270,7 @@ class PostgresGuardTests(unittest.TestCase):
                 self.rollbacks = 0
                 self._stage_del = set()
                 self._stage_obj = {}
+                self._stage_del_map = {}
                 self._stage_evt = []
                 self._stage_purge = []
 
@@ -242,6 +290,10 @@ class PostgresGuardTests(unittest.TestCase):
                             else:
                                 outer._stage_del.add(did)
                                 self._next = (did,)
+                        elif "SELECT deleted FROM tj_objects" in sql:
+                            k = p[0]
+                            cur_del = deleted_map.get(k)
+                            self._next = (cur_del,) if cur_del is not None else None
                         elif "WHERE tj_objects.seq < EXCLUDED.seq" in sql:
                             k, seq = p[0], p[3]
                             cur_seq = outer._stage_obj.get(k, objects.get(k))
@@ -249,6 +301,7 @@ class PostgresGuardTests(unittest.TestCase):
                                 self._next = None
                             else:
                                 outer._stage_obj[k] = seq
+                                outer._stage_del_map[k] = bool(p[5])
                                 self._next = (seq,)
                         elif "DELETE FROM tj_events WHERE object_key = %s" in sql:
                             outer._stage_purge.append(p[0])
@@ -273,11 +326,13 @@ class PostgresGuardTests(unittest.TestCase):
                 self.commits += 1
                 deliveries.update(self._stage_del)
                 objects.update(self._stage_obj)
+                deleted_map.update(self._stage_del_map)
                 for k in self._stage_purge:
                     events[:] = [e for e in events if e != k]
                 events.extend(self._stage_evt)
                 self._stage_del.clear()
                 self._stage_obj.clear()
+                self._stage_del_map.clear()
                 self._stage_evt.clear()
                 self._stage_purge.clear()
 
@@ -285,6 +340,7 @@ class PostgresGuardTests(unittest.TestCase):
                 self.rollbacks += 1
                 self._stage_del.clear()
                 self._stage_obj.clear()
+                self._stage_del_map.clear()
                 self._stage_evt.clear()
                 self._stage_purge.clear()
 
@@ -306,8 +362,11 @@ class PostgresGuardTests(unittest.TestCase):
         self.assertTrue(sink.ingest("d1", {"event": "changed", "object": "Order/eu:1", "seq": 5, "state": {"total": 10}})["duplicate"])
         # Out-of-order stale delivery ignored.
         self.assertTrue(sink.ingest("d2", {"event": "changed", "object": "Order/eu:1", "seq": 3, "state": {"total": 1}})["stale"])
-        # Deletion purges events.
+        # Deletion purges events, and a delayed emit after deletion is skipped.
         sink.ingest("d3", {"event": "changed", "object": "Order/eu:1", "seq": 6, "state": None})
+        self.assertEqual(events, [])
+        r_emit = sink.ingest("d4", {"event": "emit", "object": "Order/eu:1", "name": "late"})
+        self.assertTrue(r_emit.get("purged"))
         self.assertEqual(events, [])
 
         # HTTP endpoint smoke tests: 401 bad sig, 200 ok, 500 hides raw exception string.
