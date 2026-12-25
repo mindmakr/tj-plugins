@@ -1,0 +1,86 @@
+// tj:postgres — opt-in server relational SQL & pgvector RAG companion plugin.
+// Runs out-of-process as a stdio MCP server (0 bytes added to tj-core, WASM, Android, or iOS).
+// Call from @server objects; pass caller identity as bound SQL parameters (`$1`, `$2`, ...).
+
+/// Tabular query result with column names and row arrays.
+export type QueryResult = {
+  columns: string[],
+  rows: any[][],
+  truncated: boolean,
+}
+
+/// Object-mapped query result where each row is a record keyed by column name.
+export type QueryObjectsResult = {
+  columns: string[],
+  rows: any[],
+  truncated: boolean,
+}
+
+/// Result of a write statement (`exec`).
+export type ExecResult = {
+  ok: boolean,
+  affected: number,
+}
+
+/// Column metadata returned by `tables()`.
+export type ColumnInfo = {
+  name: string,
+  type: string,
+}
+
+/// Table schema summary returned by `tables()`.
+export type TableInfo = {
+  name: string,
+  columns: ColumnInfo[],
+}
+
+/// Match returned by `vectorSearch()` using pgvector cosine similarity.
+export type VectorMatch = {
+  id: string,
+  score: number,
+  metadata: any,
+}
+
+/// Runs a read-only parameterized SQL query (`$1`, `$2`, ...) and returns rows as positional arrays.
+export async function query(sql: string, params: any[] = []): Promise<QueryResult> {
+  return await plugin("postgres", "query", { sql, params })
+}
+
+/// Runs a read-only parameterized SQL query (`$1`, `$2`, ...) and returns rows as JSON objects.
+export async function queryObjects(sql: string, params: any[] = []): Promise<QueryObjectsResult> {
+  return await plugin("postgres", "queryObjects", { sql, params })
+}
+
+/// Executes a parameterized write statement when `POSTGRES_ALLOW_WRITE=1` is set on the plugin.
+export async function exec(sql: string, params: any[] = []): Promise<ExecResult> {
+  return await plugin("postgres", "exec", { sql, params })
+}
+
+/// Lists tables and their columns in the given PostgreSQL schema (default `"public"`).
+export async function tables(schema: string = "public"): Promise<TableInfo[]> {
+  return await plugin("postgres", "tables", { schema })
+}
+
+/// Searches a pgvector column by cosine similarity (`1 - (col <=> embedding)`).
+/// Optional `whereSql` is a single boolean expression using `$1`, `$2`, ... placeholders.
+export async function vectorSearch(
+  table: string,
+  column: string,
+  embedding: number[],
+  limit: number = 10,
+  idColumn: string = "id",
+  metaColumn: string = "metadata",
+  whereSql: string = "",
+  params: any[] = [],
+): Promise<VectorMatch[]> {
+  return await plugin("postgres", "vectorSearch", {
+    table,
+    column,
+    embedding,
+    limit,
+    idColumn,
+    metaColumn,
+    whereSql,
+    params,
+  })
+}

@@ -1,0 +1,85 @@
+// tj:blob — opt-in S3-compatible object storage plugin (AWS S3, Cloudflare R2, MinIO, GCS, or local dev dir).
+// Runs out-of-process as a pure-stdlib Python stdio MCP server (0 bytes added to tj-core, WASM, Android, or iOS).
+// Store only object keys, content hashes, and metadata inside tinyjump objects; keep large binaries here.
+
+/// Metadata about a stored blob object.
+export type BlobMeta = {
+  key: string,
+  size: number,
+  contentType: string,
+  etag: string,
+  lastModified: string,
+}
+
+/// Result of uploading a blob via `putBase64()`.
+export type PutResult = {
+  key: string,
+  size: number,
+  etag: string,
+  sha256: string,
+}
+
+/// Downloaded blob payload and metadata returned by `getBase64()`.
+export type GetResult = {
+  key: string,
+  contentType: string,
+  size: number,
+  base64: string,
+  sha256: string,
+}
+
+/// Short-lived presigned URL for direct client upload/download.
+export type PresignedUrl = {
+  url: string,
+  method: string,
+  expiresIn: number,
+}
+
+/// Paginated listing result returned by `list()`.
+export type ListResult = {
+  items: BlobMeta[],
+  truncated: boolean,
+}
+
+/// Uploads base64-encoded bytes to `key` (capped by `BLOB_MAX_BYTES`, default 10 MiB).
+export async function putBase64(
+  key: string,
+  base64Data: string,
+  contentType: string = "application/octet-stream",
+): Promise<PutResult> {
+  return await plugin("blob", "putBase64", { key, base64Data, contentType })
+}
+
+/// Downloads bytes from `key` as base64 along with size, content type, and SHA-256.
+export async function getBase64(key: string): Promise<GetResult> {
+  return await plugin("blob", "getBase64", { key })
+}
+
+/// Returns metadata (`size`, `contentType`, `etag`, `lastModified`) for `key`.
+export async function head(key: string): Promise<BlobMeta> {
+  return await plugin("blob", "head", { key })
+}
+
+/// Deletes the blob at `key`.
+export async function remove(key: string): Promise<boolean> {
+  return await plugin("blob", "remove", { key })
+}
+
+/// Lists blobs matching `prefix` (max `limit` 1..=1000).
+export async function list(prefix: string = "", limit: number = 100): Promise<ListResult> {
+  return await plugin("blob", "list", { prefix, limit })
+}
+
+/// Generates a short-lived SigV4 presigned `GET` URL (`expiresSecs` 1..=3600).
+export async function presignGet(key: string, expiresSecs: number = 300): Promise<PresignedUrl> {
+  return await plugin("blob", "presignGet", { key, expiresSecs })
+}
+
+/// Generates a short-lived SigV4 presigned `PUT` URL (`expiresSecs` 1..=3600).
+export async function presignPut(
+  key: string,
+  contentType: string = "application/octet-stream",
+  expiresSecs: number = 300,
+): Promise<PresignedUrl> {
+  return await plugin("blob", "presignPut", { key, contentType, expiresSecs })
+}
