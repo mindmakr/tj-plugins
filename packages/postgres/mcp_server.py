@@ -69,23 +69,13 @@ FORBIDDEN_READ_TOKENS = frozenset(
     }
 )
 
-FORBIDDEN_WHERE_TOKENS = frozenset(
+FORBIDDEN_WHERE_TOKENS = FORBIDDEN_READ_TOKENS | frozenset(
     {
         "UNION",
         "INTERSECT",
         "EXCEPT",
         "SELECT",
         "WITH",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-        "MERGE",
-        "CREATE",
-        "DROP",
-        "ALTER",
-        "TRUNCATE",
-        "COPY",
-        "SET_CONFIG",
     }
 )
 
@@ -94,9 +84,8 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$")
+DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
 PLACEHOLDER_RE = re.compile(r"\$([1-9][0-9]*)")
-WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 DEFAULT_MAX_ROWS = 1000
 MAX_ROWS_CEILING = 10000
@@ -106,8 +95,12 @@ DEFAULT_VECTOR_LIMIT = 10
 MAX_VECTOR_LIMIT = 200
 
 
-def _is_ident_char(ch: str) -> bool:
-    return ch.isalnum() or ch in ("_", "$")
+def _is_ident_start(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_" or ord(ch) >= 0x80
+
+
+def _is_ident_cont(ch: str) -> bool:
+    return _is_ident_start(ch) or ("0" <= ch <= "9") or ch == "$"
 
 
 def _match_dollar_tag(sql: str, pos: int) -> str | None:
@@ -120,7 +113,7 @@ def _scan_postgres_sql(
     *,
     translate_params: bool = False,
     params: list[Any] | None = None,
-) -> tuple[str, list[Any], list[int], list[str], int]:
+) -> tuple[str, list[Any], list[int], list[str], int, bool]:
     """PostgreSQL-aware lexer supporting:
     - standard `'...'` strings (`''` escaping)
     - `E'...'` / `e'...'` C-style escape strings (`\\` and `\'`)
@@ -244,9 +237,9 @@ def _scan_postgres_sql(
             block_depth = 1
             i += 2
             continue
-        if ch in ("U", "u") and nxt == "&" and i + 2 < n and sql[i + 2] == '"' and (i == 0 or not _is_ident_char(sql[i - 1])):
+        if ch in ("U", "u") and nxt == "&" and i + 2 < n and sql[i + 2] == '"':
             raise ValueError('Unicode-escaped identifiers (U&"...") are not allowed')
-        if ch in ("E", "e") and nxt == "'" and (i == 0 or not _is_ident_char(sql[i - 1])):
+        if ch in ("E", "e") and nxt == "'":
             emit(ch + "'")
             in_single = True
             single_escape = True
@@ -264,20 +257,26 @@ def _scan_postgres_sql(
             in_double = True
             i += 1
             continue
+        if _is_ident_start(ch):
+            j = i + 1
+            while j < n and _is_ident_cont(sql[j]):
+                j += 1
+            ident = sql[i:j]
+            words.append(ident.upper())
+            emit(ident)
+            i = j
+            continue
         if ch == "$":
             tag = _match_dollar_tag(sql, i)
             if tag is not None:
-                prev_ok = i == 0 or not _is_ident_char(sql[i - 1])
-                if prev_ok:
-                    emit(tag)
-                    dollar_tag = tag
-                    saw_dollar_quote = True
-                    i += len(tag)
-                    continue
+                emit(tag)
+                dollar_tag = tag
+                saw_dollar_quote = True
+                i += len(tag)
+                continue
             if translate_params:
-                prev_ok = i == 0 or not _is_ident_char(sql[i - 1])
-                m = PLACEHOLDER_RE.match(sql, i) if prev_ok else None
-                if m and (m.end() == n or not _is_ident_char(sql[m.end()])):
+                m = PLACEHOLDER_RE.match(sql, i)
+                if m and (m.end() == n or not _is_ident_cont(sql[m.end()])):
                     idx = int(m.group(1))
                     plist = params or []
                     if idx > len(plist):
@@ -308,14 +307,6 @@ def _scan_postgres_sql(
             emit(")")
             i += 1
             continue
-        if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_":
-            m = WORD_RE.match(sql, i)
-            if m is not None:
-                word = m.group(0)
-                words.append(word.upper())
-                emit(word)
-                i = m.end()
-                continue
         emit(ch)
         i += 1
 

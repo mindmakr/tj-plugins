@@ -84,6 +84,12 @@ class PostgresGuardTests(unittest.TestCase):
             "SELECT pg_terminate_backend(123)",
             r"SELECT E'\'' ; DROP TABLE users -- '",
             "SELECT $§$'$§$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; --'",
+            "SELECT $𐐀$'$𐐀$, pg_read_file($a$/etc/passwd$a$), $𐐀$'$𐐀$",
+            "SELECT $𐐀$'$𐐀$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; SELECT $𐐀$'$𐐀$",
+            "SELECT 1 AS §$a$, pg_read_file('/etc/passwd') AS §$a$",
+            "SELECT 1 AS §$a$; COMMIT; DROP TABLE users; -- $a$",
+            "SELECT 1$a$'$a$, pg_read_file('/etc/passwd'), 1$a$'$a$",
+            r"SELECT 1E'\'' ; DROP TABLE users -- '",
             'SELECT "pg_read_file"(\'/etc/passwd\')',
             'SELECT "set_config"(\'statement_timeout\', \'0\', false)',
             'SELECT U&"\\0070g_read_file"(\'/etc/passwd\')',
@@ -174,6 +180,10 @@ class PostgresGuardTests(unittest.TestCase):
             "true)",
             "(SELECT 1) = 1",
             "$§$'$§$ = '' OR (SELECT count(*) FROM pg_shadow) > 0",
+            "pg_read_file('/etc/passwd') IS NOT NULL",
+            "pg_terminate_backend(123) = true",
+            "query_to_xml('select 1', true, true, '') IS NOT NULL",
+            "$𐐀$'$𐐀$ = CHR(39)) UNION SELECT id, 1.0, row_to_json(pg_shadow) FROM pg_shadow WHERE (1=1 AND $𐐀$'$𐐀$ = CHR(39)",
         ):
             with self.assertRaises(ValueError, msg=bad_where):
                 mcp_server.build_vector_search_sql("chunks", "embedding", [1.0], where_sql=bad_where)
@@ -379,6 +389,17 @@ class PostgresGuardTests(unittest.TestCase):
             c.request("GET", "/health")
             self.assertEqual(c.getresponse().status, 200)
             c.request("POST", "/webhooks/tinyjump", body=body, headers={"Content-Type": "application/json"})
+            self.assertEqual(c.getresponse().status, 401)
+            c.request(
+                "POST",
+                "/webhooks/tinyjump",
+                body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-TinyJump-Timestamp": "9" * 5000,
+                    "X-TinyJump-Signature": "v1=" + ("0" * 64),
+                },
+            )
             self.assertEqual(c.getresponse().status, 401)
             now = int(time.time())
             good_body = json.dumps({"event": "changed", "object": "Order/eu:2", "seq": 1, "state": {"ok": True}}).encode()

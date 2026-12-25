@@ -88,7 +88,7 @@ def validate_blob_key(key: Any, *, allow_empty: bool = False) -> str:
     if key.lower().endswith(META_SUFFIX):
         raise ValueError(f"key must not end with reserved suffix {META_SUFFIX!r}")
     parts = key.split("/")
-    if any(p in ("..", ".") or p == "" or p.startswith(".tj-blob-") for p in parts):
+    if any(p in ("..", ".") or p == "" or p.lower().startswith(".tj-blob-") for p in parts):
         raise ValueError("key must not contain empty, '.', '..', or reserved '.tj-blob-' path segments")
     return key
 
@@ -468,7 +468,7 @@ class LocalBlobBackend:
         items: list[dict[str, Any]] = []
         truncated = False
         for p in sorted(self.root.rglob("*")):
-            if p.is_symlink() or not p.is_file() or p.name.lower().endswith(META_SUFFIX) or p.name.startswith(".tj-blob-"):
+            if p.is_symlink() or not p.is_file() or p.name.lower().endswith(META_SUFFIX) or p.name.lower().startswith(".tj-blob-"):
                 continue
             try:
                 resolved = p.resolve()
@@ -784,10 +784,11 @@ class BlobMcpServer:
             if not isinstance(raw_b64, str):
                 raise ValueError("base64Data must be a string")
             max_encoded = ((self.max_bytes + 2) // 3) * 4 + 4
-            if len(raw_b64.strip()) > max_encoded:
+            clean_b64 = raw_b64.strip()
+            if len(clean_b64) > max_encoded:
                 raise ValueError(f"base64Data exceeds BLOB_MAX_BYTES ({self.max_bytes} decoded bytes)")
             try:
-                data = base64.b64decode(raw_b64, validate=True)
+                data = base64.b64decode(clean_b64, validate=True)
             except Exception as exc:  # noqa: BLE001
                 raise ValueError(f"invalid base64Data: {exc}") from exc
             if len(data) > self.max_bytes:

@@ -326,6 +326,7 @@ def make_handler(sink: PostgresWebhookSink, secret: bytes, max_age_secs: int) ->
                 sig_hdr = (self.headers.get("X-TinyJump-Signature") or "").strip()
                 if (
                     not ts_hdr
+                    or len(ts_hdr) > 12
                     or not ts_hdr.isascii()
                     or not ts_hdr.isdigit()
                     or abs(int(time.time()) - int(ts_hdr)) > max_age_secs

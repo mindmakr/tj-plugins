@@ -62,6 +62,7 @@ class BlobPluginTests(unittest.TestCase):
             "docs/a.pdf.tjmeta.json",
             "docs/a.pdf.TJMETA.JSON",
             "docs/.tj-blob-tmp",
+            "docs/.TJ-BLOB-tmp",
         ):
             with self.assertRaises(ValueError, msg=bad):
                 mcp_server.validate_blob_key(bad)
@@ -196,7 +197,7 @@ class BlobPluginTests(unittest.TestCase):
                     "BLOB_PUBLIC_BASE_URL": "https://cdn.example.com",
                 }
             )
-            payload = base64.b64encode(b"hello world").decode("ascii")
+            payload = base64.b64encode(b"hello world").decode("ascii") + "\n"
             put_res = srv.call_tool("putBase64", {"key": "docs/hi.txt", "base64Data": payload, "contentType": "text/plain"})
             self.assertEqual(put_res["size"], 11)
 
