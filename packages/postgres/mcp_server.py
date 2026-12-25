@@ -63,6 +63,23 @@ FORBIDDEN_READ_TOKENS = frozenset(
         "PG_LS_TMPDIR",
         "PG_RELOAD_CONF",
         "QUERY_TO_XML",
+        "QUERY_TO_XML_AND_XMLSCHEMA",
+        "TABLE_TO_XML",
+        "TABLE_TO_XMLSCHEMA",
+        "SCHEMA_TO_XML",
+        "DATABASE_TO_XML",
+        "INTO",
+        "PG_SLEEP",
+        "PG_SLEEP_FOR",
+        "PG_SLEEP_UNTIL",
+        "LO_GET",
+        "LO_PUT",
+        "LO_CREATE",
+        "LO_UNLINK",
+        "PG_ADVISORY_LOCK",
+        "PG_ADVISORY_LOCK_SHARED",
+        "PG_TRY_ADVISORY_LOCK",
+        "PG_ADVISORY_XACT_LOCK",
         "DBLINK",
         "DBLINK_EXEC",
         "DBLINK_CONNECT",
@@ -123,7 +140,7 @@ def _scan_postgres_sql(
     - `%` -> `%%` escaping across ALL lexer states when `translate_params=True`
     - identifier-boundary-safe `$N` -> `%s` rewriting when `translate_params=True`
 
-    Returns `(output_sql, expanded_params, semicolon_positions, bare_upper_words, paren_depth)`.
+    Returns `(output_sql, expanded_params, semicolon_positions, bare_upper_words, paren_depth, saw_dollar_quote)`.
     """
     out: list[str] = []
     expanded: list[Any] = []
@@ -155,7 +172,7 @@ def _scan_postgres_sql(
 
         if in_line_comment:
             emit(ch)
-            if ch == "\n":
+            if ch in ("\n", "\r"):
                 in_line_comment = False
             i += 1
             continue
@@ -822,7 +839,7 @@ class PostgresMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-postgres", "version": "1.0.2"},
+                    "serverInfo": {"name": "tinyjump-postgres", "version": "1.0.4"},
                 },
             }
 

@@ -90,6 +90,11 @@ class PostgresGuardTests(unittest.TestCase):
             "SELECT 1 AS §$a$; COMMIT; DROP TABLE users; -- $a$",
             "SELECT 1$a$'$a$, pg_read_file('/etc/passwd'), 1$a$'$a$",
             r"SELECT 1E'\'' ; DROP TABLE users -- '",
+            "SELECT 1 -- x\r, pg_read_file('/etc/passwd')",
+            "SELECT 1 -- x\r; SELECT 2",
+            "SELECT table_to_xml('pg_shadow', true, true, '')",
+            "SELECT pg_sleep(1)",
+            "SELECT 1 INTO newtable",
             'SELECT "pg_read_file"(\'/etc/passwd\')',
             'SELECT "set_config"(\'statement_timeout\', \'0\', false)',
             'SELECT U&"\\0070g_read_file"(\'/etc/passwd\')',
@@ -99,6 +104,8 @@ class PostgresGuardTests(unittest.TestCase):
 
         # Unicode identifiers must not crash with AssertionError.
         self.assertEqual(mcp_server.validate_read_only_sql("SELECT é FROM t"), "SELECT é FROM t")
+        with self.assertRaises(ValueError):
+            mcp_server.validate_write_sql("INSERT INTO t VALUES (1) -- x\r; DROP TABLE users")
 
     def test_lexer_dollar_quotes_nested_comments_and_percent_escaping(self):
         # Dollar-quoted semicolons stay inside one statement.
@@ -183,6 +190,8 @@ class PostgresGuardTests(unittest.TestCase):
             "pg_read_file('/etc/passwd') IS NOT NULL",
             "pg_terminate_backend(123) = true",
             "query_to_xml('select 1', true, true, '') IS NOT NULL",
+            "pg_sleep(1) IS NOT NULL",
+            "table_to_xml('pg_shadow', true, true, '') IS NOT NULL",
             "$𐐀$'$𐐀$ = CHR(39)) UNION SELECT id, 1.0, row_to_json(pg_shadow) FROM pg_shadow WHERE (1=1 AND $𐐀$'$𐐀$ = CHR(39)",
         ):
             with self.assertRaises(ValueError, msg=bad_where):

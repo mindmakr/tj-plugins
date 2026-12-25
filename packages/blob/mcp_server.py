@@ -468,14 +468,15 @@ class LocalBlobBackend:
         items: list[dict[str, Any]] = []
         truncated = False
         for p in sorted(self.root.rglob("*")):
-            if p.is_symlink() or not p.is_file() or p.name.lower().endswith(META_SUFFIX) or p.name.lower().startswith(".tj-blob-"):
+            rel_path = p.relative_to(self.root)
+            if p.is_symlink() or not p.is_file() or p.name.lower().endswith(META_SUFFIX) or any(part.lower().startswith(".tj-blob-") for part in rel_path.parts):
                 continue
             try:
                 resolved = p.resolve()
                 resolved.relative_to(self.root)
             except ValueError:
                 continue
-            rel = p.relative_to(self.root).as_posix()
+            rel = rel_path.as_posix()
             if full_prefix and not rel.startswith(full_prefix):
                 continue
             if len(items) >= limit:
@@ -841,7 +842,7 @@ class BlobMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-blob", "version": "1.0.2"},
+                    "serverInfo": {"name": "tinyjump-blob", "version": "1.0.4"},
                 },
             }
 

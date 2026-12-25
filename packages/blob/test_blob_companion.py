@@ -218,13 +218,18 @@ class BlobPluginTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 srv.call_tool("putBase64", {"key": "docs/too-big.bin", "base64Data": oversized_b64})
 
-            # Temp files `.tj-blob-*` are hidden from list().
+            # Temp files `.tj-blob-*` and ancestor `.TJ-BLOB-*` dirs are hidden from list().
             tmp_file = Path(tmp) / "tenant-a" / "docs" / ".tj-blob-partial"
             tmp_file.write_bytes(b"tmp")
+            tmp_dir = Path(tmp) / "tenant-a" / "docs" / ".TJ-BLOB-DIR"
+            tmp_dir.mkdir()
+            (tmp_dir / "normal.txt").write_bytes(b"hidden")
             listed = srv.call_tool("list", {"prefix": "docs/", "limit": 10})
             self.assertEqual(len(listed["items"]), 1)
             self.assertEqual(listed["items"][0]["key"], "docs/hi.txt")
             tmp_file.unlink()
+            (tmp_dir / "normal.txt").unlink()
+            tmp_dir.rmdir()
 
             # Symlink escape check (skip only if OS denies symlink creation).
             with tempfile.TemporaryDirectory() as outside:
