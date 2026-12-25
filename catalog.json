@@ -169,7 +169,7 @@
     {
       "name": "postgres",
       "kind": "plugin",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "trust": "official",
       "license": "MIT",
       "publisher": "mindmakr",

@@ -1,11 +1,11 @@
 {
   "name": "postgres",
   "kind": "plugin",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "trust": "official",
   "source": "https://github.com/mindmakr/tj-plugins",
   "entry": "packages/postgres/plugin.tj",
-  "commit": "9c87d47070b20e9d24e80c0a50a7389657a36f40",
+  "commit": "d2f3774ceee167ea98ed997543cbecc122c0908e",
   "sha256": "438d56a970a7c7e08a264e01d8cec919e40e1321413152721bc4fa33d25722bd",
   "license": "MIT",
   "publisher": "mindmakr",
