@@ -43,6 +43,8 @@ Run `tj check app.tj --min-trust verified` in CI to verify every locked package'
 | `slug` | `library` | Official | Clean URL-safe ASCII slug helpers (`slugify`, `slugifyMax`) |
 | `csv` | `library` | Official | RFC 4180 CSV parser and serializer (`parseCsv`, `toCsv`) |
 | `duckdb` | `plugin` | Official | Opt-in DuckDB & DuckDB 2.0 Quack analytics/Parquet server plugin (`query`, `queryObjects`, `exec`, `exportParquet`, `tables`) with Python MCP server and HMAC webhook sink |
+| `postgres` | `plugin` | Official | Opt-in PostgreSQL relational SQL & `pgvector` RAG server plugin (`query`, `queryObjects`, `exec`, `tables`, `vectorSearch`) with Python MCP server and HMAC webhook sink |
+| `blob` | `plugin` | Official | Opt-in S3-compatible object storage plugin (`putBase64`, `getBase64`, `head`, `remove`, `list`, `presignGet`, `presignPut`) with pure-stdlib SigV4 MCP server |
 | `geo` | `library` | Official | Deterministic geospatial math helpers (`distanceMeters`, `pointInPolygon`) for server and device code |
 | `validate` | `library` | Official | Deterministic validators (`isEmail`, `isPhone`, `isUuid`, `isHttpsUrl`, `isIban`) |
 | `whiteboard` | `library` | Official | Collaborative drawing board helpers (`PALETTE`, `isHexColor`, `clampWidth`, `strokeKey`, `validateStrokePoints`) for `<Native name="Whiteboard" />` |

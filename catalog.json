@@ -2,6 +2,21 @@
   "version": 1,
   "packages": [
     {
+      "name": "blob",
+      "kind": "plugin",
+      "version": "1.0.0",
+      "trust": "official",
+      "license": "MIT",
+      "publisher": "mindmakr",
+      "summary": "Opt-in S3-compatible object storage plugin (AWS S3, R2, MinIO, GCS, or local dev dir) with pure-stdlib SigV4 MCP server",
+      "permissions": {
+        "network": [],
+        "plugins": ["blob"],
+        "pii": [],
+        "device": []
+      }
+    },
+    {
       "name": "camera",
       "kind": "device-plugin",
       "version": "1.0.0",
@@ -147,6 +162,21 @@
       "permissions": {
         "network": [],
         "plugins": [],
+        "pii": [],
+        "device": []
+      }
+    },
+    {
+      "name": "postgres",
+      "kind": "plugin",
+      "version": "1.0.0",
+      "trust": "official",
+      "license": "MIT",
+      "publisher": "mindmakr",
+      "summary": "Opt-in PostgreSQL relational SQL & pgvector RAG server plugin (query, queryObjects, exec, tables, vectorSearch) with Python MCP server and HMAC webhook sink",
+      "permissions": {
+        "network": [],
+        "plugins": ["postgres"],
         "pii": [],
         "device": []
       }

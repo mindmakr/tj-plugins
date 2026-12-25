@@ -1,0 +1,20 @@
+{
+  "name": "postgres",
+  "kind": "plugin",
+  "version": "1.0.0",
+  "trust": "official",
+  "source": "https://github.com/mindmakr/tj-plugins",
+  "entry": "packages/postgres/plugin.tj",
+  "commit": "3022049067b27f350edc3023a64ca44ac0495691",
+  "sha256": "438d56a970a7c7e08a264e01d8cec919e40e1321413152721bc4fa33d25722bd",
+  "license": "MIT",
+  "publisher": "mindmakr",
+  "permissions": {
+    "network": [],
+    "plugins": [
+      "postgres"
+    ],
+    "pii": [],
+    "device": []
+  }
+}
