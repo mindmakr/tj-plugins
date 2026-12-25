@@ -14,8 +14,10 @@ It adds **0 bytes** to `tj-core`, WASM, Android, iOS, and the `tj` CLI binary.
 
 ```sh
 tj add postgres
-pip install -r .tj-packages/postgres/requirements.txt   # or point at your checkout of packages/postgres
+pip install "psycopg[binary]>=3.2"
 ```
+
+For production read-only queries, use a least-privilege PostgreSQL role granted only `SELECT` on the target schemas.
 
 ## Configure `plugins.json`
 

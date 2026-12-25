@@ -76,6 +76,7 @@ export async function presignGet(key: string, expiresSecs: number = 300): Promis
 }
 
 /// Generates a short-lived SigV4 presigned `PUT` URL (`expiresSecs` 1..=3600).
+/// S3/R2 signs `Content-Type`, so the uploader must send the exact same `Content-Type` header.
 export async function presignPut(
   key: string,
   contentType: string = "application/octet-stream",

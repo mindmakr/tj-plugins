@@ -47,4 +47,5 @@ For local development without S3 credentials, pass `"BLOB_LOCAL_DIR": "./.tj-blo
 - Set `BLOB_KEY_PREFIX` (e.g. `"prod/orders"`) to jail all operations inside a bucket prefix.
 - Non-loopback `BLOB_ENDPOINT` requires `https://` unless `BLOB_ALLOW_INSECURE=1`.
 - `BLOB_MAX_BYTES` defaults to 10 MiB (ceiling 50 MiB). For larger files, issue a short-lived `presignPut` / `presignGet` URL (`1..=3600` seconds) and keep only the object key and SHA-256 hash inside TinyJump objects.
+- `presignPut` signs the `Content-Type` header in AWS SigV4: clients uploading via the returned URL must send the exact same `Content-Type` header or S3/R2 will reject the request with `403 SignatureDoesNotMatch`.
 - Keep `TJ_MAX_OBJECT_BYTES` small (default 256 KB) by never embedding raw images, PDFs, or audio inside `@server` objects.

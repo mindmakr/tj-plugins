@@ -4,9 +4,10 @@
 Compatible with tinyjump's `webhooks.json` outgoing format (`docs/host-protocol.md`):
 - Verifies `X-TinyJump-Timestamp` and `X-TinyJump-Signature: v1=<hex(HMAC-SHA256)>`
   in constant time over `"{timestamp}.{raw_body}"`.
-- Deduplicates retries via `X-TinyJump-Delivery`.
-- Enforces monotone `seq` ordering on `tj_objects` (JSONB + GIN index) and handles
-  `state: null` deletions/erasures (`PURGE_ON_DELETE=1` deletes historical `tj_events`).
+- Runs every ingestion inside a single atomic database transaction (`autocommit=False`)
+  with `ON CONFLICT ... DO NOTHING` delivery deduplication and monotone `seq` guarding
+  (`WHERE tj_objects.seq < EXCLUDED.seq`) so crashes and concurrent replicas cannot lose
+  events, skip GDPR `PURGE_ON_DELETE=1` purges, or overwrite newer state.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Mapping
 
@@ -26,6 +28,7 @@ MIN_SECRET_LEN = 16
 DEFAULT_MAX_AGE_SECS = 300
 MAX_ALLOWED_AGE_SECS = 3600
 MAX_BODY_BYTES = 2 * 1024 * 1024
+HANDLER_TIMEOUT_SECS = 30
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 SCHEMA_SQL: tuple[str, ...] = (
@@ -127,7 +130,7 @@ def parse_max_age(raw: str | None) -> int:
 
 
 class PostgresWebhookSink:
-    """Thread-safe PostgreSQL sink for tinyjump outgoing webhook events."""
+    """Thread-safe, transactional PostgreSQL sink for tinyjump outgoing webhook events."""
 
     def __init__(
         self,
@@ -135,18 +138,34 @@ class PostgresWebhookSink:
         *,
         purge_on_delete: bool = False,
         clock: Callable[[], int] = lambda: int(time.time()),
+        reconnect_fn: Callable[[], Any] | None = None,
     ) -> None:
         self.con = connection
         self.lock = threading.Lock()
         self.purge_on_delete = purge_on_delete
         self.clock = clock
+        self._reconnect_fn = reconnect_fn
         self.init_schema()
+
+    def _ensure_conn(self) -> Any:
+        if (self.con is None or getattr(self.con, "closed", 0)) and self._reconnect_fn is not None:
+            self.con = self._reconnect_fn()
+        return self.con
 
     def init_schema(self) -> None:
         with self.lock:
-            with self.con.cursor() as cur:
-                for ddl in SCHEMA_SQL:
-                    cur.execute(ddl)
+            con = self._ensure_conn()
+            try:
+                with con.cursor() as cur:
+                    for ddl in SCHEMA_SQL:
+                        cur.execute(ddl)
+                con.commit()
+            except Exception:
+                try:
+                    con.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
 
     def ingest(self, delivery_id: str | None, payload: Mapping[str, Any]) -> dict[str, Any]:
         event_type = payload.get("event")
@@ -155,48 +174,48 @@ class PostgresWebhookSink:
         object_key = payload.get("object", "")
         class_name, object_id = split_object_key(object_key)
         received_at = int(self.clock())
-        did = (delivery_id or "").strip() or f"auto_{received_at}_{object_key}"
+        did = (delivery_id or "").strip() or f"auto_{uuid.uuid4().hex}"
         payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
         with self.lock:
-            with self.con.cursor() as cur:
-                cur.execute(
-                    "SELECT 1 FROM tj_deliveries WHERE delivery_id = %s",
-                    [did],
-                )
-                if cur.fetchone() is not None:
-                    return {"ok": True, "duplicate": True, "deliveryId": did}
-
-                if event_type == "changed":
-                    seq = payload.get("seq")
-                    if not isinstance(seq, int) or isinstance(seq, bool):
-                        raise ValueError("changed webhook payload requires integer 'seq'")
-                    state = payload.get("state")
-
+            con = self._ensure_conn()
+            try:
+                with con.cursor() as cur:
+                    # Atomic delivery deduplication across concurrent replicas.
                     cur.execute(
-                        "SELECT seq FROM tj_objects WHERE object_key = %s",
-                        [object_key],
+                        "INSERT INTO tj_deliveries (delivery_id, received_at) "
+                        "VALUES (%s, %s) "
+                        "ON CONFLICT (delivery_id) DO NOTHING "
+                        "RETURNING delivery_id",
+                        [did, received_at],
                     )
-                    row = cur.fetchone()
-                    current_seq = row[0] if row is not None else None
-                    if current_seq is not None and seq <= current_seq:
-                        cur.execute(
-                            "INSERT INTO tj_deliveries (delivery_id, received_at) VALUES (%s, %s)",
-                            [did, received_at],
-                        )
-                        return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
+                    if cur.fetchone() is None:
+                        con.commit()
+                        return {"ok": True, "duplicate": True, "deliveryId": did}
 
-                    if state is None:
-                        self._upsert_object(
+                    if event_type == "changed":
+                        seq = payload.get("seq")
+                        if not isinstance(seq, int) or isinstance(seq, bool):
+                            raise ValueError("changed webhook payload requires integer 'seq'")
+                        state = payload.get("state")
+                        deleted = state is None
+                        state_json = None if deleted else json.dumps(state, separators=(",", ":"), sort_keys=True)
+
+                        # Atomic monotone upsert: stale events never overwrite newer state.
+                        updated_seq = self._upsert_object(
                             cur,
                             object_key=object_key,
                             class_name=class_name,
                             object_id=object_id,
                             seq=seq,
-                            state_json=None,
-                            deleted=True,
+                            state_json=state_json,
+                            deleted=deleted,
                         )
-                        if self.purge_on_delete:
+                        if updated_seq is None:
+                            con.commit()
+                            return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
+
+                        if deleted and self.purge_on_delete:
                             cur.execute(
                                 "DELETE FROM tj_events WHERE object_key = %s",
                                 [object_key],
@@ -209,37 +228,22 @@ class PostgresWebhookSink:
                                 [did, received_at, "changed", class_name, object_id, object_key, seq, None, payload_json],
                             )
                     else:
-                        state_json = json.dumps(state, separators=(",", ":"), sort_keys=True)
-                        self._upsert_object(
-                            cur,
-                            object_key=object_key,
-                            class_name=class_name,
-                            object_id=object_id,
-                            seq=seq,
-                            state_json=state_json,
-                            deleted=False,
-                        )
+                        event_name = payload.get("name")
+                        event_name_str = str(event_name) if event_name is not None else None
                         cur.execute(
                             "INSERT INTO tj_events "
                             "(delivery_id, received_at, event_type, class_name, object_id, object_key, seq, event_name, payload_json) "
                             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)",
-                            [did, received_at, "changed", class_name, object_id, object_key, seq, None, payload_json],
+                            [did, received_at, "emit", class_name, object_id, object_key, None, event_name_str, payload_json],
                         )
-                else:
-                    event_name = payload.get("name")
-                    event_name_str = str(event_name) if event_name is not None else None
-                    cur.execute(
-                        "INSERT INTO tj_events "
-                        "(delivery_id, received_at, event_type, class_name, object_id, object_key, seq, event_name, payload_json) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)",
-                        [did, received_at, "emit", class_name, object_id, object_key, None, event_name_str, payload_json],
-                    )
-
-                cur.execute(
-                    "INSERT INTO tj_deliveries (delivery_id, received_at) VALUES (%s, %s)",
-                    [did, received_at],
-                )
-        return {"ok": True, "duplicate": False, "deliveryId": did}
+                con.commit()
+                return {"ok": True, "duplicate": False, "deliveryId": did}
+            except Exception:
+                try:
+                    con.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
 
     def _upsert_object(
         self,
@@ -251,7 +255,7 @@ class PostgresWebhookSink:
         seq: int,
         state_json: str | None,
         deleted: bool,
-    ) -> None:
+    ) -> int | None:
         cur.execute(
             """
             INSERT INTO tj_objects (object_key, class_name, object_id, seq, state_json, deleted, updated_at)
@@ -263,13 +267,19 @@ class PostgresWebhookSink:
               state_json = EXCLUDED.state_json,
               deleted = EXCLUDED.deleted,
               updated_at = NOW()
+            WHERE tj_objects.seq < EXCLUDED.seq
+            RETURNING seq
             """,
             [object_key, class_name, object_id, seq, state_json, deleted],
         )
+        row = cur.fetchone()
+        return int(row[0]) if row is not None else None
 
 
 def make_handler(sink: PostgresWebhookSink, secret: bytes, max_age_secs: int) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        timeout = HANDLER_TIMEOUT_SECS
+
         def _send(self, status: int, body: Mapping[str, Any]) -> None:
             raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
@@ -318,7 +328,8 @@ def make_handler(sink: PostgresWebhookSink, secret: bytes, max_age_secs: int) ->
                 self._send(400, {"error": str(exc)})
                 return
             except Exception as exc:  # noqa: BLE001
-                self._send(500, {"error": str(exc)})
+                sys.stderr.write(f"[tj-postgres-sink] ingest error: {exc}\n")
+                self._send(500, {"error": "internal database error"})
                 return
             self._send(200, result)
 
@@ -340,10 +351,12 @@ def main() -> int:
     host, port_s = listen.rsplit(":", 1)
     env = dict(os.environ)
     env["POSTGRES_ALLOW_WRITE"] = "1"
-    con = connect_postgres(env)
+    connect = lambda: connect_postgres(env, autocommit=False)  # noqa: E731
+    con = connect()
     sink = PostgresWebhookSink(
         con,
         purge_on_delete=os.environ.get("PURGE_ON_DELETE", "") == "1",
+        reconnect_fn=connect,
     )
     max_age = parse_max_age(os.environ.get("WEBHOOK_MAX_AGE_SECS"))
     httpd = ThreadingHTTPServer((host, int(port_s)), make_handler(sink, secret, max_age))

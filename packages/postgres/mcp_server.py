@@ -33,12 +33,61 @@ ALLOWED_READ_KEYWORDS = frozenset(
     }
 )
 
+FORBIDDEN_READ_TOKENS = frozenset(
+    {
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "CREATE",
+        "DROP",
+        "ALTER",
+        "TRUNCATE",
+        "COPY",
+        "GRANT",
+        "REVOKE",
+        "VACUUM",
+        "CALL",
+        "DO",
+        "SET_CONFIG",
+        "LO_IMPORT",
+        "LO_EXPORT",
+        "PG_TERMINATE_BACKEND",
+        "PG_CANCEL_BACKEND",
+        "PG_READ_FILE",
+        "PG_READ_BINARY_FILE",
+        "PG_LS_DIR",
+    }
+)
+
+FORBIDDEN_WHERE_TOKENS = frozenset(
+    {
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "SELECT",
+        "WITH",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "CREATE",
+        "DROP",
+        "ALTER",
+        "TRUNCATE",
+        "COPY",
+        "SET_CONFIG",
+    }
+)
+
 VALID_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 PLACEHOLDER_RE = re.compile(r"\$([1-9][0-9]*)")
+WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 DEFAULT_MAX_ROWS = 1000
 MAX_ROWS_CEILING = 10000
@@ -48,30 +97,223 @@ DEFAULT_VECTOR_LIMIT = 10
 MAX_VECTOR_LIMIT = 200
 
 
-def _strip_leading_ws_and_comments(sql: str) -> str:
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "$")
+
+
+def _match_dollar_tag(sql: str, pos: int) -> str | None:
+    m = DOLLAR_TAG_RE.match(sql, pos)
+    return m.group(0) if m else None
+
+
+def _scan_postgres_sql(
+    sql: str,
+    *,
+    translate_params: bool = False,
+    params: list[Any] | None = None,
+) -> tuple[str, list[Any], list[int], list[str], int]:
+    """PostgreSQL-aware lexer supporting:
+    - standard `'...'` strings (`''` escaping)
+    - `E'...'` / `e'...'` C-style escape strings (`\\` and `\'`)
+    - `$tag$...$tag$` dollar-quoted strings
+    - `"..."` double-quoted identifiers
+    - `--` line comments and nested `/* /* ... */ */` block comments
+    - `%` -> `%%` escaping across ALL lexer states when `translate_params=True`
+    - identifier-boundary-safe `$N` -> `%s` rewriting when `translate_params=True`
+
+    Returns `(output_sql, expanded_params, semicolon_positions, bare_upper_words, paren_depth)`.
+    """
+    out: list[str] = []
+    expanded: list[Any] = []
+    semi_positions: list[int] = []
+    words: list[str] = []
+    paren_depth = 0
+
     i = 0
     n = len(sql)
+    in_single = False
+    single_escape = False
+    in_double = False
+    in_line_comment = False
+    block_depth = 0
+    dollar_tag: str | None = None
+    min_paren_depth = 0
+
+    def emit(text: str) -> None:
+        if translate_params:
+            out.append(text.replace("%", "%%"))
+        else:
+            out.append(text)
+
     while i < n:
         ch = sql[i]
-        if ch.isspace():
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            emit(ch)
+            if ch == "\n":
+                in_line_comment = False
             i += 1
             continue
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            i += 2
-            while i < n and sql[i] != "\n":
+
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                emit("/*")
+                block_depth += 1
+                i += 2
+                continue
+            if ch == "*" and nxt == "/":
+                emit("*/")
+                block_depth -= 1
+                i += 2
+                continue
+            emit(ch)
+            i += 1
+            continue
+
+        if dollar_tag is not None:
+            if sql.startswith(dollar_tag, i):
+                emit(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+                continue
+            emit(ch)
+            i += 1
+            continue
+
+        if in_single:
+            if single_escape and ch == "\\":
+                # C-style escape inside E'...' string consumes the next character.
+                if i + 1 < n:
+                    emit(ch + nxt)
+                    i += 2
+                else:
+                    raise ValueError("unterminated escape sequence in E'...' string literal")
+                continue
+            if ch == "'":
+                if nxt == "'":
+                    emit("''")
+                    i += 2
+                    continue
+                emit("'")
+                in_single = False
+                single_escape = False
                 i += 1
+                continue
+            emit(ch)
+            i += 1
             continue
-        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            end = sql.find("*/", i + 2)
-            if end == -1:
-                raise ValueError("unterminated block comment in SQL")
-            i = end + 2
+
+        if in_double:
+            if ch == '"':
+                if nxt == '"':
+                    emit('""')
+                    i += 2
+                    continue
+                emit('"')
+                in_double = False
+                i += 1
+                continue
+            emit(ch)
+            i += 1
             continue
-        break
-    return sql[i:]
+
+        # Normal SQL code state
+        if ch == "-" and nxt == "-":
+            emit("--")
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            emit("/*")
+            block_depth = 1
+            i += 2
+            continue
+        if ch in ("E", "e") and nxt == "'" and (i == 0 or not _is_ident_char(sql[i - 1])):
+            emit(ch + "'")
+            in_single = True
+            single_escape = True
+            i += 2
+            continue
+        if ch == "'":
+            emit("'")
+            in_single = True
+            single_escape = False
+            i += 1
+            continue
+        if ch == '"':
+            emit('"')
+            in_double = True
+            i += 1
+            continue
+        if ch == "$":
+            tag = _match_dollar_tag(sql, i)
+            if tag is not None:
+                prev_ok = i == 0 or not _is_ident_char(sql[i - 1])
+                if prev_ok:
+                    emit(tag)
+                    dollar_tag = tag
+                    i += len(tag)
+                    continue
+            if translate_params:
+                prev_ok = i == 0 or not _is_ident_char(sql[i - 1])
+                m = PLACEHOLDER_RE.match(sql, i) if prev_ok else None
+                if m and (m.end() == n or not _is_ident_char(sql[m.end()])):
+                    idx = int(m.group(1))
+                    plist = params or []
+                    if idx > len(plist):
+                        raise ValueError(
+                            f"SQL references placeholder ${idx} but only {len(plist)} param(s) were supplied"
+                        )
+                    out.append("%s")
+                    expanded.append(plist[idx - 1])
+                    i = m.end()
+                    continue
+            emit("$")
+            i += 1
+            continue
+        if ch == ";":
+            semi_positions.append(i)
+            emit(";")
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            emit("(")
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth -= 1
+            if paren_depth < min_paren_depth:
+                min_paren_depth = paren_depth
+            emit(")")
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            m = WORD_RE.match(sql, i)
+            assert m is not None
+            word = m.group(0)
+            words.append(word.upper())
+            emit(word)
+            i = m.end()
+            continue
+        emit(ch)
+        i += 1
+
+    if in_single:
+        raise ValueError("unterminated string literal in SQL")
+    if in_double:
+        raise ValueError("unterminated quoted identifier in SQL")
+    if block_depth > 0:
+        raise ValueError("unterminated block comment in SQL")
+    if dollar_tag is not None:
+        raise ValueError("unterminated dollar-quoted string in SQL")
+
+    final_depth = min_paren_depth if min_paren_depth < 0 else paren_depth
+    return "".join(out), expanded, semi_positions, words, final_depth
 
 
-def _split_single_statement(sql: str) -> str:
+def _split_single_statement(sql: str) -> tuple[str, list[str]]:
     """Rejects multi-statement SQL while permitting an optional single trailing `;`."""
     if not isinstance(sql, str):
         raise ValueError("sql must be a string")
@@ -81,77 +323,7 @@ def _split_single_statement(sql: str) -> str:
     if not trimmed:
         raise ValueError("sql must not be empty")
 
-    in_single = False
-    in_double = False
-    in_line_comment = False
-    in_block_comment = False
-    i = 0
-    n = len(trimmed)
-    semi_positions: list[int] = []
-
-    while i < n:
-        ch = trimmed[i]
-        nxt = trimmed[i + 1] if i + 1 < n else ""
-
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-
-        if in_single:
-            if ch == "'":
-                if nxt == "'":
-                    i += 2
-                    continue
-                in_single = False
-            i += 1
-            continue
-
-        if in_double:
-            if ch == '"':
-                if nxt == '"':
-                    i += 2
-                    continue
-                in_double = False
-            i += 1
-            continue
-
-        if ch == "-" and nxt == "-":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = True
-            i += 2
-            continue
-        if ch == "'":
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            i += 1
-            continue
-        if ch == ";":
-            semi_positions.append(i)
-        i += 1
-
-    if in_single:
-        raise ValueError("unterminated string literal in SQL")
-    if in_double:
-        raise ValueError("unterminated quoted identifier in SQL")
-    if in_block_comment:
-        raise ValueError("unterminated block comment in SQL")
-
+    _, _, semi_positions, words, _ = _scan_postgres_sql(trimmed)
     if len(semi_positions) > 1:
         raise ValueError("multi-statement SQL is not allowed")
     if semi_positions:
@@ -161,136 +333,45 @@ def _split_single_statement(sql: str) -> str:
         trimmed = trimmed[:pos].strip()
         if not trimmed:
             raise ValueError("sql must not be empty")
-    return trimmed
+    return trimmed, words
 
 
 def validate_read_only_sql(sql: str) -> str:
-    """Validates that `sql` is a single read-only query statement."""
-    stmt = _split_single_statement(sql)
-    body = _strip_leading_ws_and_comments(stmt)
-    match = re.match(r"^([A-Za-z_]+)", body)
-    if not match:
+    """Validates that `sql` is a single read-only query statement with no mutating keywords."""
+    stmt, words = _split_single_statement(sql)
+    if not words:
         raise ValueError("sql must start with a read-only keyword")
-    keyword = match.group(1).upper()
+    keyword = words[0]
     if keyword not in ALLOWED_READ_KEYWORDS:
         raise ValueError(
             f"query only permits read-only SQL ({keyword} is not allowed; use exec with POSTGRES_ALLOW_WRITE=1)"
         )
+    for w in words:
+        if w in FORBIDDEN_READ_TOKENS:
+            raise ValueError(
+                f"query only permits read-only SQL ({w} is not allowed inside read queries)"
+            )
     return stmt
 
 
 def validate_write_sql(sql: str) -> str:
     """Validates that `sql` is a single SQL statement."""
-    return _split_single_statement(sql)
+    stmt, _ = _split_single_statement(sql)
+    return stmt
 
 
 def translate_dollar_params(sql: str, params: list[Any]) -> tuple[str, list[Any]]:
     """Translates `$1, $2, ...` positional placeholders outside strings/comments to `%s`.
 
-    Expands `params` in placeholder appearance order so repeated references like `$1 ... $1`
-    work cleanly with both `psycopg` and `psycopg2`.
+    Handles `E'...'` escape strings, `$tag$...$tag$` dollar-quoting, nested block comments,
+    identifier boundaries (preserving `foo$1`), and escapes `%` -> `%%` in all lexer states.
     """
-    out: list[str] = []
-    expanded: list[Any] = []
-    in_single = False
-    in_double = False
-    in_line_comment = False
-    in_block_comment = False
-    i = 0
-    n = len(sql)
-
-    while i < n:
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < n else ""
-
-        if in_line_comment:
-            out.append(ch)
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-
-        if in_block_comment:
-            out.append(ch)
-            if ch == "*" and nxt == "/":
-                out.append(nxt)
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-
-        if in_single:
-            if ch == "%":
-                out.append("%%")
-                i += 1
-                continue
-            out.append(ch)
-            if ch == "'":
-                if nxt == "'":
-                    out.append(nxt)
-                    i += 2
-                    continue
-                in_single = False
-            i += 1
-            continue
-
-        if in_double:
-            out.append(ch)
-            if ch == '"':
-                if nxt == '"':
-                    out.append(nxt)
-                    i += 2
-                    continue
-                in_double = False
-            i += 1
-            continue
-
-        if ch == "-" and nxt == "-":
-            out.append("--")
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            out.append("/*")
-            in_block_comment = True
-            i += 2
-            continue
-        if ch == "'":
-            out.append(ch)
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            out.append(ch)
-            in_double = True
-            i += 1
-            continue
-        if ch == "%":
-            # Escape literal percent signs (e.g. LIKE '%foo%') for psycopg %s formatting.
-            out.append("%%")
-            i += 1
-            continue
-        if ch == "$":
-            m = PLACEHOLDER_RE.match(sql, i)
-            if m:
-                idx = int(m.group(1))
-                if idx > len(params):
-                    raise ValueError(
-                        f"SQL references placeholder ${idx} but only {len(params)} param(s) were supplied"
-                    )
-                out.append("%s")
-                expanded.append(params[idx - 1])
-                i = m.end()
-                continue
-        out.append(ch)
-        i += 1
-
-    return "".join(out), expanded
+    pg_sql, expanded, _, _, _ = _scan_postgres_sql(sql, translate_params=True, params=params)
+    return pg_sql, expanded
 
 
 def validate_postgres_url(url: str | None, allow_insecure: bool = False) -> str:
-    """Validates `POSTGRES_URL`, requiring TLS `sslmode` for non-loopback hosts."""
+    """Validates `POSTGRES_URL`, rejecting libpq host overrides and requiring TLS off-loopback."""
     if not url or not url.strip():
         raise ValueError("POSTGRES_URL is required")
     cleaned = url.strip()
@@ -299,11 +380,16 @@ def validate_postgres_url(url: str | None, allow_insecure: bool = False) -> str:
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("postgres", "postgresql"):
         raise ValueError("POSTGRES_URL must start with postgres:// or postgresql://")
+    authority = parsed.netloc.rsplit("@", 1)[-1]
+    if "," in authority:
+        raise ValueError("multi-host POSTGRES_URL authorities are not allowed")
+    qs = parse_qs(parsed.query)
+    if any(k.lower() in ("host", "hostaddr") for k in qs):
+        raise ValueError("POSTGRES_URL must not override host via query parameters (host/hostaddr)")
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValueError("POSTGRES_URL must include a hostname")
     if host not in LOOPBACK_HOSTS and not allow_insecure:
-        qs = parse_qs(parsed.query)
         modes = [m.lower() for m in qs.get("sslmode", [])]
         if not modes or any(m not in VALID_SSLMODES for m in modes):
             raise ValueError(
@@ -355,9 +441,19 @@ def validate_where_expr(where_sql: Any) -> str:
         raise ValueError("whereSql must be a string")
     if "\x00" in where_sql:
         raise ValueError("whereSql must not contain NUL bytes")
-    if ";" in where_sql or "--" in where_sql or "/*" in where_sql or "*/" in where_sql:
-        raise ValueError("whereSql must be a single boolean expression without ';', '--', or block comments")
+    if "--" in where_sql or "/*" in where_sql or "*/" in where_sql:
+        raise ValueError("whereSql must not contain SQL comments")
     cleaned = where_sql.strip()
+    if not cleaned:
+        return ""
+    _, _, semi_positions, words, paren_depth = _scan_postgres_sql(cleaned)
+    if semi_positions:
+        raise ValueError("whereSql must be a single boolean expression without ';'")
+    if paren_depth != 0:
+        raise ValueError("whereSql must have balanced parentheses")
+    for w in words:
+        if w in FORBIDDEN_WHERE_TOKENS:
+            raise ValueError(f"whereSql does not permit {w}")
     return cleaned
 
 
@@ -446,7 +542,7 @@ def parse_timeout_ms(raw: str | None) -> int:
     return n
 
 
-def connect_postgres(env: Mapping[str, str]) -> Any:
+def connect_postgres(env: Mapping[str, str], *, autocommit: bool = True) -> Any:
     """Connects to PostgreSQL via `psycopg` (v3) or `psycopg2` with fail-closed defaults."""
     allow_insecure = env.get("POSTGRES_ALLOW_INSECURE", "") == "1"
     allow_write = env.get("POSTGRES_ALLOW_WRITE", "") == "1"
@@ -457,18 +553,32 @@ def connect_postgres(env: Mapping[str, str]) -> Any:
     try:
         import psycopg  # type: ignore[import-not-found]
 
-        con = psycopg.connect(url, autocommit=True)
+        con = psycopg.connect(url, autocommit=autocommit)
     except ImportError:
         import psycopg2  # type: ignore[import-not-found]
 
         con = psycopg2.connect(url)
-        con.autocommit = True
+        con.autocommit = autocommit
 
     with con.cursor() as cur:
         cur.execute(f"SET statement_timeout = {timeout_ms}")
         if not allow_write:
             cur.execute("SET default_transaction_read_only = on")
+    if not autocommit:
+        con.commit()
     return con
+
+
+def _is_conn_closed(con: Any) -> bool:
+    if con is None:
+        return True
+    closed = getattr(con, "closed", 0)
+    return bool(closed)
+
+
+def _is_conn_error(exc: Exception) -> bool:
+    name = type(exc).__name__
+    return name in ("OperationalError", "InterfaceError", "BrokenPipeError", "ConnectionResetError")
 
 
 def tool_definitions() -> list[dict[str, Any]]:
@@ -552,26 +662,59 @@ class PostgresMcpServer:
         self.env = dict(os.environ if env is None else env)
         self.allow_write = self.env.get("POSTGRES_ALLOW_WRITE", "") == "1"
         self.max_rows = parse_max_rows(self.env.get("POSTGRES_MAX_ROWS"))
+        self.timeout_ms = parse_timeout_ms(self.env.get("POSTGRES_STATEMENT_TIMEOUT_MS"))
         self._connect_fn = connect_fn
         self._con = connection
 
     def _conn(self) -> Any:
-        if self._con is None:
+        if _is_conn_closed(self._con):
             self._con = self._connect_fn(self.env)
         return self._con
 
-    def _fetch(self, sql: str, params: list[Any]) -> tuple[list[str], list[list[Any]], bool]:
-        with self._conn().cursor() as cur:
-            cur.execute(sql, params)
-            desc = cur.description or []
-            columns = [str(col[0]) for col in desc]
-            fetched = cur.fetchmany(self.max_rows + 1)
-            truncated = len(fetched) > self.max_rows
-            rows = [
-                [normalize_json_value(cell) for cell in row]
-                for row in fetched[: self.max_rows]
-            ]
-            return columns, rows, truncated
+    def _reset_conn(self) -> None:
+        con = self._con
+        self._con = None
+        if con is not None:
+            close = getattr(con, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _fetch_read_only(self, sql: str, params: list[Any]) -> tuple[list[str], list[list[Any]], bool]:
+        """Executes a read query inside an explicit `BEGIN TRANSACTION READ ONLY` ... `ROLLBACK`."""
+        last_err: Exception | None = None
+        for attempt in range(2):
+            con = self._conn()
+            try:
+                with con.cursor() as cur:
+                    cur.execute("BEGIN TRANSACTION READ ONLY")
+                    try:
+                        cur.execute(f"SET LOCAL statement_timeout = {self.timeout_ms}")
+                        cur.execute(sql, params)
+                        desc = cur.description or []
+                        columns = [str(col[0]) for col in desc]
+                        fetched = cur.fetchmany(self.max_rows + 1)
+                        truncated = len(fetched) > self.max_rows
+                        rows = [
+                            [normalize_json_value(cell) for cell in row]
+                            for row in fetched[: self.max_rows]
+                        ]
+                        return columns, rows, truncated
+                    finally:
+                        try:
+                            cur.execute("ROLLBACK")
+                        except Exception:  # noqa: BLE001
+                            pass
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if attempt == 0 and _is_conn_error(exc):
+                    self._reset_conn()
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
 
     def _fetch_query(self, sql: str, params: Any) -> tuple[list[str], list[list[Any]], bool]:
         stmt = validate_read_only_sql(sql)
@@ -579,7 +722,7 @@ class PostgresMcpServer:
         if not isinstance(bound, list):
             raise ValueError("params must be an array")
         pg_sql, pg_params = translate_dollar_params(stmt, bound)
-        return self._fetch(pg_sql, pg_params)
+        return self._fetch_read_only(pg_sql, pg_params)
 
     def call_tool(self, name: str, arguments: Mapping[str, Any] | None) -> Any:
         args = {} if arguments is None else dict(arguments)
@@ -600,15 +743,23 @@ class PostgresMcpServer:
             if not isinstance(bound, list):
                 raise ValueError("params must be an array")
             pg_sql, pg_params = translate_dollar_params(stmt, bound)
-            with self._conn().cursor() as cur:
-                cur.execute(pg_sql, pg_params)
-                rowcount = getattr(cur, "rowcount", 0)
-                affected = int(rowcount) if isinstance(rowcount, int) and rowcount >= 0 else 0
-            return {"ok": True, "affected": affected}
+            for attempt in range(2):
+                con = self._conn()
+                try:
+                    with con.cursor() as cur:
+                        cur.execute(pg_sql, pg_params)
+                        rowcount = getattr(cur, "rowcount", 0)
+                        affected = int(rowcount) if isinstance(rowcount, int) and rowcount >= 0 else 0
+                    return {"ok": True, "affected": affected}
+                except Exception as exc:  # noqa: BLE001
+                    if attempt == 0 and _is_conn_error(exc):
+                        self._reset_conn()
+                        continue
+                    raise
 
         if name == "tables":
             schema = validate_identifier(args.get("schema", "public"), "schema")
-            _, rows, _ = self._fetch(
+            _, rows, _ = self._fetch_read_only(
                 "SELECT table_name, column_name, data_type "
                 "FROM information_schema.columns "
                 "WHERE table_schema = %s "
@@ -633,7 +784,7 @@ class PostgresMcpServer:
                 where_sql=args.get("whereSql", ""),
                 params=args.get("params"),
             )
-            _, rows, _ = self._fetch(sql, pg_params)
+            _, rows, _ = self._fetch_read_only(sql, pg_params)
             return [
                 {
                     "id": str(row[0]),
@@ -660,7 +811,7 @@ class PostgresMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-postgres", "version": "1.0.0"},
+                    "serverInfo": {"name": "tinyjump-postgres", "version": "1.0.1"},
                 },
             }
 

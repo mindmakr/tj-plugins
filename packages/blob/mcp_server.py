@@ -5,8 +5,10 @@ Pure Python 3 standard library (zero pip dependencies).
 Supports two backends:
 1. S3-compatible (`BLOB_ENDPOINT`, `BLOB_BUCKET`, `BLOB_ACCESS_KEY_ID`,
    `BLOB_SECRET_ACCESS_KEY`, optional `BLOB_REGION` default `"auto"`,
-   optional `BLOB_PATH_STYLE=1`) using AWS SigV4 signing.
-2. Local dev directory (`BLOB_LOCAL_DIR`) jailed to a single root directory.
+   optional `BLOB_PATH_STYLE=1`) using AWS SigV4 signing with redirects disabled
+   and bounded streaming reads.
+2. Local dev directory (`BLOB_LOCAL_DIR`) jailed to a single root directory with
+   symlink rejection and atomic temp-file writes.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +37,37 @@ MAX_EXPIRES = 3600
 MAX_LIST_LIMIT = 1000
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 SAFE_CONTENT_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(\s*;.*)?$")
+SAFE_BUCKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")
+META_SUFFIX = ".tjmeta.json"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses all HTTP 3xx redirects so credentials and requests cannot leak or downgrade."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise RuntimeError(f"HTTP redirect ({code}) refused for blob request")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _canonical_header_value(value: str) -> str:
+    return re.sub(r"\s+", " ", value.strip())
+
+
+def _strip_default_port(scheme: str, netloc: str) -> str:
+    if scheme == "https" and netloc.endswith(":443"):
+        return netloc[:-4]
+    if scheme == "http" and netloc.endswith(":80"):
+        return netloc[:-3]
+    return netloc
+
+
+def validate_bucket_name(bucket: str) -> str:
+    cleaned = bucket.strip()
+    if not cleaned or not SAFE_BUCKET_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"invalid BLOB_BUCKET name: {bucket!r}")
+    return cleaned
 
 
 def validate_blob_key(key: Any, *, allow_empty: bool = False) -> str:
@@ -51,6 +85,8 @@ def validate_blob_key(key: Any, *, allow_empty: bool = False) -> str:
         if allow_empty:
             return ""
         raise ValueError("key must not be empty")
+    if key.endswith(META_SUFFIX):
+        raise ValueError(f"key must not end with reserved suffix {META_SUFFIX!r}")
     parts = key.split("/")
     if any(p in ("..", ".") or p == "" for p in parts):
         raise ValueError("key must not contain empty, '.', or '..' path segments")
@@ -81,7 +117,7 @@ def validate_content_type(ct: Any) -> str:
         return "application/octet-stream"
     if not isinstance(ct, str) or "\r" in ct or "\n" in ct or not SAFE_CONTENT_TYPE_RE.match(ct.strip()):
         raise ValueError(f"invalid contentType: {ct!r}")
-    return ct.strip()
+    return _canonical_header_value(ct)
 
 
 def validate_expires(raw: Any) -> int:
@@ -164,15 +200,17 @@ def sign_s3_headers(
     payload_hash = hashlib.sha256(payload).hexdigest()
 
     headers_to_sign = {
-        "host": host,
+        "host": _canonical_header_value(host),
         "x-amz-content-sha256": payload_hash,
         "x-amz-date": amz_date,
     }
+    norm_ct: str | None = None
     if content_type is not None:
-        headers_to_sign["content-type"] = content_type
+        norm_ct = _canonical_header_value(content_type)
+        headers_to_sign["content-type"] = norm_ct
 
     sorted_keys = sorted(headers_to_sign.keys())
-    canonical_headers = "".join(f"{k}:{headers_to_sign[k].strip()}\n" for k in sorted_keys)
+    canonical_headers = "".join(f"{k}:{headers_to_sign[k]}\n" for k in sorted_keys)
     signed_headers = ";".join(sorted_keys)
     canonical_request = "\n".join(
         [
@@ -204,8 +242,8 @@ def sign_s3_headers(
             f"SignedHeaders={signed_headers}, Signature={signature}"
         ),
     }
-    if content_type is not None:
-        out["Content-Type"] = content_type
+    if norm_ct is not None:
+        out["Content-Type"] = norm_ct
     return out
 
 
@@ -226,13 +264,14 @@ def presign_s3_url(
     amz_date = ts.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = ts.strftime("%Y%m%d")
     credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
+    clean_host = _strip_default_port(scheme, _canonical_header_value(host))
 
-    signed_headers_dict = {"host": host}
+    signed_headers_dict = {"host": clean_host}
     if content_type is not None and method.upper() == "PUT":
-        signed_headers_dict["content-type"] = content_type
+        signed_headers_dict["content-type"] = _canonical_header_value(content_type)
     sorted_keys = sorted(signed_headers_dict.keys())
     signed_headers = ";".join(sorted_keys)
-    canonical_headers = "".join(f"{k}:{signed_headers_dict[k].strip()}\n" for k in sorted_keys)
+    canonical_headers = "".join(f"{k}:{signed_headers_dict[k]}\n" for k in sorted_keys)
 
     q_params = {
         "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
@@ -262,7 +301,7 @@ def presign_s3_url(
     signing_key = _signing_key(secret_key, date_stamp, region)
     signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
     final_query = _canonical_query(q_params) + f"&X-Amz-Signature={signature}"
-    return f"{scheme}://{host}{_s3_encode_path(canonical_uri)}?{final_query}"
+    return f"{scheme}://{clean_host}{_s3_encode_path(canonical_uri)}?{final_query}"
 
 
 def parse_list_objects_v2_xml(xml_bytes: bytes, strip_prefix: str = "") -> tuple[list[dict[str, Any]], bool]:
@@ -297,17 +336,53 @@ def parse_list_objects_v2_xml(xml_bytes: bytes, strip_prefix: str = "") -> tuple
     return items, truncated
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tj-blob-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 class LocalBlobBackend:
     """Filesystem backend jailed under `BLOB_LOCAL_DIR` for local development and tests."""
 
-    def __init__(self, root_dir: str, prefix: str = "", public_base_url: str | None = None) -> None:
+    def __init__(
+        self,
+        root_dir: str,
+        prefix: str = "",
+        public_base_url: str | None = None,
+        allow_insecure: bool = False,
+    ) -> None:
         self.root = Path(root_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.prefix = prefix
-        self.public_base_url = public_base_url.rstrip("/") if public_base_url else None
+        if public_base_url:
+            parsed = validate_endpoint(public_base_url, allow_insecure=allow_insecure)
+            self.public_base_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+        else:
+            self.public_base_url = None
 
     def _resolve(self, full_key: str) -> Path:
-        target = (self.root / full_key).resolve()
+        raw_target = self.root / full_key
+        if raw_target.is_symlink():
+            raise ValueError("symlinks are not permitted in BLOB_LOCAL_DIR")
+        # Reject symlink parents along the relative path too.
+        cur = self.root
+        for part in Path(full_key).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError("symlinks are not permitted in BLOB_LOCAL_DIR")
+        target = raw_target.resolve()
         try:
             target.relative_to(self.root)
         except ValueError as exc:
@@ -317,20 +392,17 @@ class LocalBlobBackend:
         return target
 
     def _meta_path(self, data_path: Path) -> Path:
-        return data_path.with_name(data_path.name + ".tjmeta.json")
+        return data_path.with_name(data_path.name + META_SUFFIX)
 
     def put(self, key: str, data: bytes, content_type: str) -> dict[str, Any]:
         full_key = apply_prefix(self.prefix, key)
         path = self._resolve(full_key)
-        path.parent.mkdir(parents=True, exist_ok=True)
         sha = hashlib.sha256(data).hexdigest()
         etag = hashlib.md5(data, usedforsecurity=False).hexdigest()
         now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-        path.write_bytes(data)
-        self._meta_path(path).write_text(
-            json.dumps({"contentType": content_type, "etag": etag, "lastModified": now_iso}),
-            encoding="utf-8",
-        )
+        _atomic_write_bytes(path, data)
+        meta_bytes = json.dumps({"contentType": content_type, "etag": etag, "lastModified": now_iso}).encode("utf-8")
+        _atomic_write_bytes(self._meta_path(path), meta_bytes)
         return {"key": key, "size": len(data), "etag": etag, "sha256": sha}
 
     def get(self, key: str, max_bytes: int) -> dict[str, Any]:
@@ -338,7 +410,10 @@ class LocalBlobBackend:
         path = self._resolve(full_key)
         if not path.is_file():
             raise FileNotFoundError(f"blob not found: {key}")
-        data = path.read_bytes()
+        if path.stat().st_size > max_bytes:
+            raise ValueError(f"blob exceeds BLOB_MAX_BYTES ({path.stat().st_size} > {max_bytes})")
+        with path.open("rb") as f:
+            data = f.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise ValueError(f"blob exceeds BLOB_MAX_BYTES ({len(data)} > {max_bytes})")
         meta = self._read_meta(path)
@@ -370,7 +445,7 @@ class LocalBlobBackend:
         if path.is_file():
             path.unlink()
         meta_path = self._meta_path(path)
-        if meta_path.is_file():
+        if meta_path.is_file() and not meta_path.is_symlink():
             meta_path.unlink()
         return True
 
@@ -383,12 +458,21 @@ class LocalBlobBackend:
         strip_with_slash = strip_p + "/" if strip_p else ""
 
         items: list[dict[str, Any]] = []
+        truncated = False
         for p in sorted(self.root.rglob("*")):
-            if not p.is_file() or p.name.endswith(".tjmeta.json"):
+            if p.is_symlink() or not p.is_file() or p.name.endswith(META_SUFFIX):
+                continue
+            try:
+                resolved = p.resolve()
+                resolved.relative_to(self.root)
+            except ValueError:
                 continue
             rel = p.relative_to(self.root).as_posix()
             if full_prefix and not rel.startswith(full_prefix):
                 continue
+            if len(items) >= limit:
+                truncated = True
+                break
             display_key = rel[len(strip_with_slash) :] if strip_with_slash and rel.startswith(strip_with_slash) else rel
             meta = self._read_meta(p)
             items.append(
@@ -400,8 +484,7 @@ class LocalBlobBackend:
                     "lastModified": meta["lastModified"],
                 }
             )
-        truncated = len(items) > limit
-        return {"items": items[:limit], "truncated": truncated}
+        return {"items": items, "truncated": truncated}
 
     def presign(self, method: str, key: str, content_type: str | None, expires_secs: int) -> dict[str, Any]:
         if not self.public_base_url:
@@ -415,7 +498,7 @@ class LocalBlobBackend:
 
     def _read_meta(self, path: Path) -> dict[str, str]:
         meta_path = self._meta_path(path)
-        if meta_path.is_file():
+        if meta_path.is_file() and not meta_path.is_symlink():
             try:
                 raw = json.loads(meta_path.read_text(encoding="utf-8"))
                 return {
@@ -436,15 +519,13 @@ class LocalBlobBackend:
 class S3BlobBackend:
     """Zero-dependency S3-compatible backend (AWS S3, Cloudflare R2, MinIO, GCS S3 interop)."""
 
-    def __init__(self, env: Mapping[str, str]) -> None:
+    def __init__(self, env: Mapping[str, str], opener: Any = _NO_REDIRECT_OPENER) -> None:
         allow_insecure = env.get("BLOB_ALLOW_INSECURE", "") == "1"
         parsed = validate_endpoint(env.get("BLOB_ENDPOINT", ""), allow_insecure=allow_insecure)
         self.scheme = parsed.scheme
-        self.endpoint_host = parsed.netloc
-        self.endpoint_path = parsed.path.rstrip("/")
-        self.bucket = env.get("BLOB_BUCKET", "").strip()
-        if not self.bucket:
-            raise ValueError("BLOB_BUCKET is required")
+        self.endpoint_host = _strip_default_port(parsed.scheme, parsed.netloc)
+        self.endpoint_path = urllib.parse.unquote(parsed.path).rstrip("/")
+        self.bucket = validate_bucket_name(env.get("BLOB_BUCKET", ""))
         self.access_key = env.get("BLOB_ACCESS_KEY_ID", "").strip()
         self.secret_key = env.get("BLOB_SECRET_ACCESS_KEY", "").strip()
         if not self.access_key or not self.secret_key:
@@ -452,6 +533,7 @@ class S3BlobBackend:
         self.region = env.get("BLOB_REGION", "auto").strip() or "auto"
         self.path_style = env.get("BLOB_PATH_STYLE", "") == "1"
         self.prefix = env.get("BLOB_KEY_PREFIX", "")
+        self._opener = opener
 
     def _target(self, key: str | None = None) -> tuple[str, str]:
         if self.path_style:
@@ -471,6 +553,7 @@ class S3BlobBackend:
         query: Mapping[str, str] | None = None,
         payload: bytes = b"",
         content_type: str | None = None,
+        max_response_bytes: int = DEFAULT_MAX_BYTES,
     ) -> tuple[bytes, Mapping[str, str]]:
         q = {} if query is None else dict(query)
         host, uri = self._target(key)
@@ -487,25 +570,42 @@ class S3BlobBackend:
         )
         qs = f"?{_canonical_query(q)}" if q else ""
         url = f"{self.scheme}://{host}{_s3_encode_path(uri)}{qs}"
-        req = urllib.request.Request(url, data=payload if method in ("PUT", "POST") else None, headers=headers, method=method)
+        req = urllib.request.Request(
+            url,
+            data=payload if method in ("PUT", "POST") else None,
+            headers=headers,
+            method=method,
+        )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.read(), dict(resp.headers.items())
+            with self._opener.open(req, timeout=30) as resp:
+                resp_headers = dict(resp.headers.items())
+                if method == "HEAD":
+                    return b"", resp_headers
+                cl_raw = resp_headers.get("Content-Length") or resp_headers.get("content-length")
+                if cl_raw is not None:
+                    try:
+                        if int(cl_raw) > max_response_bytes:
+                            raise ValueError(f"blob exceeds BLOB_MAX_BYTES ({int(cl_raw)} > {max_response_bytes})")
+                    except ValueError as ve:
+                        if "BLOB_MAX_BYTES" in str(ve):
+                            raise
+                data = resp.read(max_response_bytes + 1)
+                if len(data) > max_response_bytes:
+                    raise ValueError(f"blob exceeds BLOB_MAX_BYTES ({len(data)} > {max_response_bytes})")
+                return data, resp_headers
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            detail = exc.read(512).decode("utf-8", errors="replace")[:300]
             raise RuntimeError(f"S3 {method} failed (HTTP {exc.code}): {detail}") from exc
 
     def put(self, key: str, data: bytes, content_type: str) -> dict[str, Any]:
         full_key = apply_prefix(self.prefix, key)
-        _, headers = self._request("PUT", full_key, payload=data, content_type=content_type)
+        _, headers = self._request("PUT", full_key, payload=data, content_type=content_type, max_response_bytes=65536)
         etag = headers.get("ETag", headers.get("etag", "")).strip('"')
         return {"key": key, "size": len(data), "etag": etag, "sha256": hashlib.sha256(data).hexdigest()}
 
     def get(self, key: str, max_bytes: int) -> dict[str, Any]:
         full_key = apply_prefix(self.prefix, key)
-        data, headers = self._request("GET", full_key)
-        if len(data) > max_bytes:
-            raise ValueError(f"blob exceeds BLOB_MAX_BYTES ({len(data)} > {max_bytes})")
+        data, headers = self._request("GET", full_key, max_response_bytes=max_bytes)
         return {
             "key": key,
             "contentType": headers.get("Content-Type", headers.get("content-type", "application/octet-stream")),
@@ -516,7 +616,7 @@ class S3BlobBackend:
 
     def head(self, key: str) -> dict[str, Any]:
         full_key = apply_prefix(self.prefix, key)
-        _, headers = self._request("HEAD", full_key)
+        _, headers = self._request("HEAD", full_key, max_response_bytes=0)
         size = int(headers.get("Content-Length", headers.get("content-length", "0")) or "0")
         return {
             "key": key,
@@ -528,7 +628,7 @@ class S3BlobBackend:
 
     def remove(self, key: str) -> bool:
         full_key = apply_prefix(self.prefix, key)
-        self._request("DELETE", full_key)
+        self._request("DELETE", full_key, max_response_bytes=65536)
         return True
 
     def list(self, prefix: str, limit: int) -> dict[str, Any]:
@@ -539,7 +639,7 @@ class S3BlobBackend:
         query = {"list-type": "2", "max-keys": str(limit)}
         if full_prefix:
             query["prefix"] = full_prefix
-        xml_bytes, _ = self._request("GET", None, query=query)
+        xml_bytes, _ = self._request("GET", None, query=query, max_response_bytes=4 * 1024 * 1024)
         items, truncated = parse_list_objects_v2_xml(xml_bytes, strip_prefix=self.prefix)
         return {"items": items, "truncated": truncated}
 
@@ -569,6 +669,7 @@ def build_backend(env: Mapping[str, str]) -> Any:
             local_dir,
             prefix=env.get("BLOB_KEY_PREFIX", ""),
             public_base_url=env.get("BLOB_PUBLIC_BASE_URL"),
+            allow_insecure=env.get("BLOB_ALLOW_INSECURE", "") == "1",
         )
     raise ValueError("configure either BLOB_ENDPOINT (+ bucket/credentials) or BLOB_LOCAL_DIR")
 
@@ -640,7 +741,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "presignPut",
-            "description": "Generate a short-lived presigned PUT URL.",
+            "description": "Generate a short-lived presigned PUT URL (uploader must send matching Content-Type header).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -728,7 +829,7 @@ class BlobMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-blob", "version": "1.0.0"},
+                    "serverInfo": {"name": "tinyjump-blob", "version": "1.0.1"},
                 },
             }
 

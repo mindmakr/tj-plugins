@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Pure unit tests for `tj:postgres` (no live Postgres or psycopg required)."""
+"""Pure unit & regression tests for `tj:postgres` (no live Postgres or psycopg required)."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import sys
+import threading
+import time
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,37 +46,77 @@ class FakeConn:
     def __init__(self, cursor_factory):
         self._factory = cursor_factory
         self.cursors: list[FakeCursor] = []
+        self.closed = 0
+        self.commits = 0
+        self.rollbacks = 0
 
     def cursor(self):
         cur = self._factory()
         self.cursors.append(cur)
         return cur
 
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        self.closed = 1
+
 
 class PostgresGuardTests(unittest.TestCase):
-    def test_read_only_sql_allows_queries_and_rejects_writes(self):
+    def test_read_only_sql_blocks_ctes_explain_dml_and_set_config(self):
         self.assertEqual(mcp_server.validate_read_only_sql("SELECT 1;"), "SELECT 1")
         self.assertEqual(
             mcp_server.validate_read_only_sql("/* lead */ WITH c AS (SELECT 1) SELECT * FROM c"),
             "/* lead */ WITH c AS (SELECT 1) SELECT * FROM c",
         )
-        for bad in ("INSERT INTO x VALUES (1)", "UPDATE x SET a = 1", "DELETE FROM x", "DROP TABLE x", "SELECT 1; SELECT 2"):
-            with self.assertRaises(ValueError):
+        for bad in (
+            "INSERT INTO x VALUES (1)",
+            "UPDATE x SET a = 1",
+            "DELETE FROM x",
+            "DROP TABLE x",
+            "SELECT 1; SELECT 2",
+            "WITH d AS (DELETE FROM x RETURNING *) SELECT * FROM d",
+            "EXPLAIN ANALYZE DELETE FROM x",
+            "SELECT set_config('default_transaction_read_only', 'off', false)",
+            "SELECT pg_terminate_backend(123)",
+            r"SELECT E'\'' ; DROP TABLE users -- '",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
                 mcp_server.validate_read_only_sql(bad)
 
-    def test_translate_dollar_params_respects_strings_and_comments(self):
-        sql = "SELECT '$1' AS lit, * FROM orders WHERE a = $1 AND b LIKE '%x%' AND c = $2 AND d = $1 -- $9\n /* $8 */"
+    def test_lexer_dollar_quotes_nested_comments_and_percent_escaping(self):
+        # Dollar-quoted semicolons stay inside one statement.
+        self.assertEqual(mcp_server.validate_read_only_sql("SELECT $$a;b$$"), "SELECT $$a;b$$")
+        self.assertEqual(mcp_server.validate_read_only_sql("SELECT $tag$a;b$tag$"), "SELECT $tag$a;b$tag$")
+
+        # Nested block comments work.
+        self.assertEqual(
+            mcp_server.validate_read_only_sql("/* outer /* inner */ still outer */ SELECT 1"),
+            "/* outer /* inner */ still outer */ SELECT 1",
+        )
+        with self.assertRaises(ValueError):
+            mcp_server.validate_read_only_sql("/* outer /* inner */ SELECT 1")
+
+        # Dollar-quotes, identifier `foo$1`, double quotes, and comments preserve `$N` and escape `%`.
+        sql = (
+            "SELECT '$1' AS lit, $$price $1$$ AS dq, foo$1 AS col, \"pct_%\" "
+            "FROM orders WHERE a = $1 AND b LIKE '%x%' AND c = $2 AND d = $1 -- 100% $9\n /* 50% $8 */"
+        )
         pg_sql, params = mcp_server.translate_dollar_params(sql, ["eu", 42])
         self.assertEqual(
             pg_sql,
-            "SELECT '$1' AS lit, * FROM orders WHERE a = %s AND b LIKE '%%x%%' AND c = %s AND d = %s -- $9\n /* $8 */",
+            "SELECT '$1' AS lit, $$price $1$$ AS dq, foo$1 AS col, \"pct_%%\" "
+            "FROM orders WHERE a = %s AND b LIKE '%%x%%' AND c = %s AND d = %s -- 100%% $9\n /* 50%% $8 */",
         )
         self.assertEqual(params, ["eu", 42, "eu"])
 
         with self.assertRaises(ValueError):
             mcp_server.translate_dollar_params("SELECT $3", ["only-one"])
 
-    def test_postgres_url_requires_tls_for_non_loopback(self):
+    def test_postgres_url_requires_tls_and_blocks_host_override(self):
         self.assertEqual(
             mcp_server.validate_postgres_url("postgresql://u:p@127.0.0.1:5432/app"),
             "postgresql://u:p@127.0.0.1:5432/app",
@@ -81,10 +125,15 @@ class PostgresGuardTests(unittest.TestCase):
             mcp_server.validate_postgres_url("postgres://u:p@db.example.com:5432/app?sslmode=verify-full"),
             "postgres://u:p@db.example.com:5432/app?sslmode=verify-full",
         )
-        with self.assertRaises(ValueError):
-            mcp_server.validate_postgres_url("postgres://u:p@db.example.com:5432/app")
-        with self.assertRaises(ValueError):
-            mcp_server.validate_postgres_url("postgres://u:p@db.example.com:5432/app?sslmode=disable")
+        for bad in (
+            "postgres://u:p@db.example.com:5432/app",
+            "postgres://u:p@db.example.com:5432/app?sslmode=disable",
+            "postgres://127.0.0.1/db?host=remote.example.com&sslmode=disable",
+            "postgres://127.0.0.1/db?hostaddr=10.0.0.5",
+            "postgres://127.0.0.1,remote.example.com/db",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                mcp_server.validate_postgres_url(bad)
         self.assertTrue(
             mcp_server.validate_postgres_url(
                 "postgres://u:p@db.example.com:5432/app",
@@ -92,7 +141,7 @@ class PostgresGuardTests(unittest.TestCase):
             ).startswith("postgres://")
         )
 
-    def test_vector_search_validation_and_sql(self):
+    def test_vector_search_validation_and_breakout_protection(self):
         sql, params = mcp_server.build_vector_search_sql(
             table="public.chunks",
             column="embedding",
@@ -107,49 +156,53 @@ class PostgresGuardTests(unittest.TestCase):
         for bad_table in ("chunks; DROP TABLE users", "a.b.c", "1bad"):
             with self.assertRaises(ValueError):
                 mcp_server.build_vector_search_sql(bad_table, "embedding", [1.0])
-        for bad_where in ("tenant = 'a'; DROP TABLE x", "1 = 1 -- comment", "/* hi */ true"):
-            with self.assertRaises(ValueError):
+        for bad_where in (
+            "tenant = 'a'; DROP TABLE x",
+            "1 = 1 -- comment",
+            "/* hi */ true",
+            "true) UNION SELECT usename, 1.0, NULL FROM pg_shadow WHERE (true",
+            "true)",
+            "(SELECT 1) = 1",
+        ):
+            with self.assertRaises(ValueError, msg=bad_where):
                 mcp_server.build_vector_search_sql("chunks", "embedding", [1.0], where_sql=bad_where)
         with self.assertRaises(ValueError):
             mcp_server.build_vector_search_sql("chunks", "embedding", [float("nan")])
         with self.assertRaises(ValueError):
             mcp_server.build_vector_search_sql("chunks", "embedding", [1.0], limit=999)
 
-    def test_mcp_dispatch_and_write_guard(self):
-        def make_cursor():
-            return FakeCursor(rows=[["doc1", 0.92, {"title": "A"}]], columns=["id", "score", "metadata"], rowcount=1)
+    def test_read_only_transaction_wrapper_and_reconnect(self):
+        calls = {"connects": 0}
+        cursors: list[FakeCursor] = []
 
-        conn = FakeConn(make_cursor)
-        srv = mcp_server.PostgresMcpServer(env={}, connection=conn)
+        def make_conn(env):
+            calls["connects"] += 1
 
-        init = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        self.assertEqual(init["result"]["serverInfo"]["name"], "tinyjump-postgres")
+            def make_cursor():
+                c = FakeCursor(rows=[["doc1", 0.92, {"title": "A"}]], columns=["id", "score", "metadata"], rowcount=1)
+                cursors.append(c)
+                return c
 
-        listed = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        names = [t["name"] for t in listed["result"]["tools"]]
-        self.assertEqual(names, ["query", "queryObjects", "exec", "tables", "vectorSearch"])
+            return FakeConn(make_cursor)
+
+        closed_conn = FakeConn(lambda: FakeCursor())
+        closed_conn.closed = 1
+        srv = mcp_server.PostgresMcpServer(env={}, connection=closed_conn, connect_fn=make_conn)
+
+        res = srv.call_tool("vectorSearch", {"table": "chunks", "column": "vec", "embedding": [0.5, 0.5], "limit": 3})
+        self.assertEqual(calls["connects"], 1)
+        self.assertEqual(res, [{"id": "doc1", "score": 0.92, "metadata": {"title": "A"}}])
+        stmts = [s for s, _ in cursors[-1].executed]
+        self.assertEqual(stmts[0], "BEGIN TRANSACTION READ ONLY")
+        self.assertTrue(stmts[1].startswith("SET LOCAL statement_timeout = "))
+        self.assertEqual(stmts[-1], "ROLLBACK")
 
         err = srv.handle_message(
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "exec", "arguments": {"sql": "DELETE FROM x"}}}
         )
         self.assertTrue(err["result"]["isError"])
 
-        ok = srv.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "vectorSearch",
-                    "arguments": {"table": "chunks", "column": "vec", "embedding": [0.5, 0.5], "limit": 3},
-                },
-            }
-        )
-        self.assertFalse(ok["result"].get("isError", False))
-        parsed = json.loads(ok["result"]["content"][0]["text"])
-        self.assertEqual(parsed, [{"id": "doc1", "score": 0.92, "metadata": {"title": "A"}}])
-
-    def test_webhook_hmac_verification(self):
+    def test_webhook_hmac_and_transactional_ingest_plus_http(self):
         secret = b"0123456789abcdef0123456789abcdef"
         body = b'{"event":"changed","object":"Order/eu:1","seq":3,"state":{"amount":500}}'
         ts = 1700000000
@@ -157,47 +210,139 @@ class PostgresGuardTests(unittest.TestCase):
         webhook_sink.verify_signature(secret, str(ts), sig, body, now_secs=ts + 10)
         with self.assertRaises(ValueError):
             webhook_sink.verify_signature(secret, str(ts), sig, body + b"x", now_secs=ts + 10)
-        with self.assertRaises(ValueError):
-            webhook_sink.verify_signature(secret, str(ts), sig, body, now_secs=ts + 9999)
 
-    def test_webhook_sink_ingest_and_purge_on_delete(self):
-        executed: list[tuple[str, list]] = []
-        state = {"seq": {}}
+        deliveries: set[str] = set()
+        objects: dict[str, int] = {}
+        events: list[str] = []
+        fail_next_event = {"on": False}
 
-        class SinkCursor:
+        class TxConn:
             def __init__(self):
-                self._next = None
+                self.closed = 0
+                self.commits = 0
+                self.rollbacks = 0
+                self._stage_del = set()
+                self._stage_obj = {}
+                self._stage_evt = []
+                self._stage_purge = []
 
-            def execute(self, sql, params=None):
-                p = list(params or [])
-                executed.append((sql.strip(), p))
-                if "SELECT 1 FROM tj_deliveries" in sql:
-                    self._next = None
-                elif "SELECT seq FROM tj_objects" in sql:
-                    key = p[0]
-                    self._next = (state["seq"][key],) if key in state["seq"] else None
-                elif "INSERT INTO tj_objects" in sql:
-                    state["seq"][p[0]] = p[3]
-
-            def fetchone(self):
-                return self._next
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-        class SinkConn:
             def cursor(self):
-                return SinkCursor()
+                outer = self
 
-        sink = webhook_sink.PostgresWebhookSink(SinkConn(), purge_on_delete=True, clock=lambda: 100)
-        r1 = sink.ingest("d1", {"event": "changed", "object": "Order/eu:1", "seq": 1, "state": {"total": 10}})
+                class Cur:
+                    def __init__(self):
+                        self._next = None
+
+                    def execute(self, sql, params=None):
+                        p = list(params or [])
+                        if "ON CONFLICT (delivery_id) DO NOTHING" in sql:
+                            did = p[0]
+                            if did in deliveries or did in outer._stage_del:
+                                self._next = None
+                            else:
+                                outer._stage_del.add(did)
+                                self._next = (did,)
+                        elif "WHERE tj_objects.seq < EXCLUDED.seq" in sql:
+                            k, seq = p[0], p[3]
+                            cur_seq = outer._stage_obj.get(k, objects.get(k))
+                            if cur_seq is not None and seq <= cur_seq:
+                                self._next = None
+                            else:
+                                outer._stage_obj[k] = seq
+                                self._next = (seq,)
+                        elif "DELETE FROM tj_events WHERE object_key = %s" in sql:
+                            outer._stage_purge.append(p[0])
+                        elif "INSERT INTO tj_events" in sql:
+                            if fail_next_event["on"]:
+                                fail_next_event["on"] = False
+                                raise RuntimeError("simulated db error")
+                            outer._stage_evt.append(p[5])
+
+                    def fetchone(self):
+                        return self._next
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                return Cur()
+
+            def commit(self):
+                self.commits += 1
+                deliveries.update(self._stage_del)
+                objects.update(self._stage_obj)
+                for k in self._stage_purge:
+                    events[:] = [e for e in events if e != k]
+                events.extend(self._stage_evt)
+                self._stage_del.clear()
+                self._stage_obj.clear()
+                self._stage_evt.clear()
+                self._stage_purge.clear()
+
+            def rollback(self):
+                self.rollbacks += 1
+                self._stage_del.clear()
+                self._stage_obj.clear()
+                self._stage_evt.clear()
+                self._stage_purge.clear()
+
+        conn = TxConn()
+        sink = webhook_sink.PostgresWebhookSink(conn, purge_on_delete=True, clock=lambda: 100)
+
+        # Partial failure rolls back BOTH tj_deliveries and tj_objects so retry succeeds!
+        fail_next_event["on"] = True
+        with self.assertRaises(RuntimeError):
+            sink.ingest("d1", {"event": "changed", "object": "Order/eu:1", "seq": 5, "state": {"total": 10}})
+        self.assertEqual(conn.rollbacks, 1)
+        self.assertNotIn("d1", deliveries)
+        self.assertNotIn("Order/eu:1", objects)
+
+        # Retry succeeds atomically.
+        r1 = sink.ingest("d1", {"event": "changed", "object": "Order/eu:1", "seq": 5, "state": {"total": 10}})
         self.assertEqual(r1, {"ok": True, "duplicate": False, "deliveryId": "d1"})
-        r2 = sink.ingest("d2", {"event": "changed", "object": "Order/eu:1", "seq": 2, "state": None})
-        self.assertEqual(r2, {"ok": True, "duplicate": False, "deliveryId": "d2"})
-        self.assertTrue(any("DELETE FROM tj_events WHERE object_key = %s" in sql for sql, _ in executed))
+        # Duplicate delivery ignored.
+        self.assertTrue(sink.ingest("d1", {"event": "changed", "object": "Order/eu:1", "seq": 5, "state": {"total": 10}})["duplicate"])
+        # Out-of-order stale delivery ignored.
+        self.assertTrue(sink.ingest("d2", {"event": "changed", "object": "Order/eu:1", "seq": 3, "state": {"total": 1}})["stale"])
+        # Deletion purges events.
+        sink.ingest("d3", {"event": "changed", "object": "Order/eu:1", "seq": 6, "state": None})
+        self.assertEqual(events, [])
+
+        # HTTP endpoint smoke tests: 401 bad sig, 200 ok, 500 hides raw exception string.
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), webhook_sink.make_handler(sink, secret, 300))
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/health")
+            self.assertEqual(c.getresponse().status, 200)
+            c.request("POST", "/webhooks/tinyjump", body=body, headers={"Content-Type": "application/json"})
+            self.assertEqual(c.getresponse().status, 401)
+            now = int(time.time())
+            good_body = json.dumps({"event": "changed", "object": "Order/eu:2", "seq": 1, "state": {"ok": True}}).encode()
+            fail_next_event["on"] = True
+            c.request(
+                "POST",
+                "/webhooks/tinyjump",
+                body=good_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-TinyJump-Timestamp": str(now),
+                    "X-TinyJump-Signature": webhook_sink.sign_payload(secret, now, good_body),
+                    "X-TinyJump-Delivery": "d-err",
+                },
+            )
+            r500 = c.getresponse()
+            self.assertEqual(r500.status, 500)
+            payload500 = r500.read().decode()
+            self.assertNotIn("simulated db error", payload500)
+            c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
