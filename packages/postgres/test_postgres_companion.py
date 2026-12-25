@@ -93,6 +93,9 @@ class PostgresGuardTests(unittest.TestCase):
             "SELECT 1 -- x\r, pg_read_file('/etc/passwd')",
             "SELECT 1 -- x\r; SELECT 2",
             "SELECT table_to_xml('pg_shadow', true, true, '')",
+            "SELECT query_to_xmlschema('SELECT 1', true, true, '')",
+            "SELECT database_to_xml_and_xmlschema(true, true, '')",
+            "SELECT pg_try_advisory_xact_lock_shared(1)",
             "SELECT pg_sleep(1)",
             "SELECT 1 INTO newtable",
             'SELECT "pg_read_file"(\'/etc/passwd\')',
@@ -192,6 +195,9 @@ class PostgresGuardTests(unittest.TestCase):
             "query_to_xml('select 1', true, true, '') IS NOT NULL",
             "pg_sleep(1) IS NOT NULL",
             "table_to_xml('pg_shadow', true, true, '') IS NOT NULL",
+            "query_to_xmlschema('SELECT 1', true, true, '') IS NOT NULL",
+            "database_to_xml_and_xmlschema(true, true, '') IS NOT NULL",
+            "pg_try_advisory_xact_lock_shared(1) = true",
             "$𐐀$'$𐐀$ = CHR(39)) UNION SELECT id, 1.0, row_to_json(pg_shadow) FROM pg_shadow WHERE (1=1 AND $𐐀$'$𐐀$ = CHR(39)",
         ):
             with self.assertRaises(ValueError, msg=bad_where):
@@ -410,6 +416,8 @@ class PostgresGuardTests(unittest.TestCase):
                 },
             )
             self.assertEqual(c.getresponse().status, 401)
+            with self.assertRaisesRegex(ValueError, "missing or invalid X-TinyJump-Timestamp header"):
+                webhook_sink.verify_signature(secret, "9" * 5000, "v1=" + ("0" * 64), b"{}")
             now = int(time.time())
             good_body = json.dumps({"event": "changed", "object": "Order/eu:2", "seq": 1, "state": {"ok": True}}).encode()
             fail_next_event["on"] = True

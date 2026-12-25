@@ -92,7 +92,7 @@ def verify_signature(
     if len(secret) < MIN_SECRET_LEN:
         raise ValueError(f"webhook secret must be at least {MIN_SECRET_LEN} bytes")
     ts_str = (timestamp_hdr or "").strip()
-    if not ts_str or not ts_str.isascii() or not ts_str.isdigit():
+    if not ts_str or len(ts_str) > 12 or not ts_str.isascii() or not ts_str.isdigit():
         raise ValueError("missing or invalid X-TinyJump-Timestamp header")
     ts = int(ts_str)
     current = int(time.time()) if now_secs is None else now_secs
