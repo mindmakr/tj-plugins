@@ -4,7 +4,7 @@
     {
       "name": "blob",
       "kind": "plugin",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "trust": "official",
       "license": "MIT",
       "publisher": "mindmakr",
@@ -169,7 +169,7 @@
     {
       "name": "postgres",
       "kind": "plugin",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "trust": "official",
       "license": "MIT",
       "publisher": "mindmakr",

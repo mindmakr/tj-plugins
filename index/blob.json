@@ -1,12 +1,12 @@
 {
   "name": "blob",
   "kind": "plugin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "trust": "official",
   "source": "https://github.com/mindmakr/tj-plugins",
   "entry": "packages/blob/plugin.tj",
-  "commit": "3022049067b27f350edc3023a64ca44ac0495691",
-  "sha256": "23d115e7c9928bdaaabfb09055ce8c93e060c882c786127835a754116d71156c",
+  "commit": "c6a4e4261a706c116d6707d09e37f0f996f18085",
+  "sha256": "6c8b98e1eed113f44e5ce3df740ef41df0fc8791b6c392f68a805268351435f6",
   "license": "MIT",
   "publisher": "mindmakr",
   "permissions": {
