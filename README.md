@@ -44,6 +44,9 @@ Run `tj check app.tj --min-trust verified` in CI to verify every locked package'
 | `csv` | `library` | Official | RFC 4180 CSV parser and serializer (`parseCsv`, `toCsv`) |
 | `duckdb` | `plugin` | Official | Opt-in DuckDB & DuckDB 2.0 Quack analytics/Parquet server plugin (`query`, `queryObjects`, `exec`, `exportParquet`, `tables`) with Python MCP server and HMAC webhook sink |
 | `postgres` | `plugin` | Official | Opt-in PostgreSQL relational SQL & `pgvector` RAG server plugin (`query`, `queryObjects`, `exec`, `tables`, `vectorSearch`) with Python MCP server and HMAC webhook sink |
+| `vector` | `plugin` | Official | Opt-in vector & hybrid KB search plugin for Qdrant, Pinecone, Chroma v2, and local SQLite dev store (`collections`, `createCollection`, `upsert`, `search`, `get`, `deleteByIds`, `deleteByFilter`, `upsertText`, `searchText`) with pure-stdlib MCP server and HMAC webhook sink |
+| `cassandra` | `plugin` | Official | Opt-in Apache Cassandra, ScyllaDB, and DataStax Astra DB plugin (`query`, `queryObjects`, `exec`, `batch`, `keyspaces`, `tables`, `describeTable`, `astraFind`, `astraInsert`, `astraDelete`) with CQL + pure-stdlib Astra Data API MCP server and HMAC webhook sink |
+| `graph` | `plugin` | Official | Opt-in graph database plugin for Neo4j Community, Aura Free/Paid, Memgraph, and local JSON dev store (`query`, `write`, `schema`, `upsertNode`, `upsertEdge`, `neighbors`, `shortestPath`, `deleteNode`, `deleteEdge`) with Query API v2, Bolt, and HMAC webhook sink |
 | `blob` | `plugin` | Official | Opt-in S3-compatible object storage plugin (`putBase64`, `getBase64`, `head`, `remove`, `list`, `presignGet`, `presignPut`) with pure-stdlib SigV4 MCP server |
 | `geo` | `library` | Official | Deterministic geospatial math helpers (`distanceMeters`, `pointInPolygon`) for server and device code |
 | `validate` | `library` | Official | Deterministic validators (`isEmail`, `isPhone`, `isUuid`, `isHttpsUrl`, `isIban`) |

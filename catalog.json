@@ -32,6 +32,21 @@
       }
     },
     {
+      "name": "cassandra",
+      "kind": "plugin",
+      "version": "1.0.0",
+      "trust": "official",
+      "license": "MIT",
+      "publisher": "mindmakr",
+      "summary": "Opt-in Apache Cassandra, ScyllaDB, and DataStax Astra DB plugin (query, queryObjects, exec, batch, keyspaces, tables, describeTable, astraFind, astraInsert, astraDelete) with CQL + pure-stdlib Astra Data API MCP server and HMAC webhook sink",
+      "permissions": {
+        "network": [],
+        "plugins": ["cassandra"],
+        "pii": [],
+        "device": []
+      }
+    },
+    {
       "name": "csv",
       "kind": "library",
       "version": "1.0.0",
@@ -102,6 +117,21 @@
       "permissions": {
         "network": [],
         "plugins": [],
+        "pii": [],
+        "device": []
+      }
+    },
+    {
+      "name": "graph",
+      "kind": "plugin",
+      "version": "1.0.0",
+      "trust": "official",
+      "license": "MIT",
+      "publisher": "mindmakr",
+      "summary": "Opt-in graph database plugin for Neo4j Community, Aura Free/Paid, Memgraph, and local JSON dev store (query, write, schema, upsertNode, upsertEdge, neighbors, shortestPath, deleteNode, deleteEdge) with Query API v2, Bolt, and HMAC webhook sink",
+      "permissions": {
+        "network": [],
+        "plugins": ["graph"],
         "pii": [],
         "device": []
       }
@@ -207,6 +237,21 @@
       "permissions": {
         "network": [],
         "plugins": [],
+        "pii": [],
+        "device": []
+      }
+    },
+    {
+      "name": "vector",
+      "kind": "plugin",
+      "version": "1.0.0",
+      "trust": "official",
+      "license": "MIT",
+      "publisher": "mindmakr",
+      "summary": "Opt-in vector and hybrid KB search plugin for Qdrant, Pinecone, Chroma v2, and local SQLite dev store (collections, createCollection, upsert, search, get, deleteByIds, deleteByFilter, upsertText, searchText) with pure-stdlib MCP server and HMAC webhook sink",
+      "permissions": {
+        "network": [],
+        "plugins": ["vector"],
         "pii": [],
         "device": []
       }

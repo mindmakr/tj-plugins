@@ -1,0 +1,20 @@
+{
+  "name": "vector",
+  "kind": "plugin",
+  "version": "1.0.0",
+  "trust": "official",
+  "source": "https://github.com/mindmakr/tj-plugins",
+  "entry": "packages/vector/plugin.tj",
+  "commit": "7735cc061f82f641330f75ef8ebe42b2e4e52b28",
+  "sha256": "571084a10d771f9c970f3af9121dd6c9ad1d390dba91fd7d4bd78b6a8f5ad7b4",
+  "license": "MIT",
+  "publisher": "mindmakr",
+  "permissions": {
+    "network": [],
+    "plugins": [
+      "vector"
+    ],
+    "pii": [],
+    "device": []
+  }
+}

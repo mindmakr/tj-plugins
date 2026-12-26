@@ -1,0 +1,20 @@
+{
+  "name": "cassandra",
+  "kind": "plugin",
+  "version": "1.0.0",
+  "trust": "official",
+  "source": "https://github.com/mindmakr/tj-plugins",
+  "entry": "packages/cassandra/plugin.tj",
+  "commit": "7735cc061f82f641330f75ef8ebe42b2e4e52b28",
+  "sha256": "db7bc3c5b48f8c64b26af86037ead174bc473dd7aba851193594e4786819f59d",
+  "license": "MIT",
+  "publisher": "mindmakr",
+  "permissions": {
+    "network": [],
+    "plugins": [
+      "cassandra"
+    ],
+    "pii": [],
+    "device": []
+  }
+}
