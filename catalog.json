@@ -34,7 +34,7 @@
     {
       "name": "cassandra",
       "kind": "plugin",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "trust": "official",
       "license": "MIT",
       "publisher": "mindmakr",
@@ -124,7 +124,7 @@
     {
       "name": "graph",
       "kind": "plugin",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "trust": "official",
       "license": "MIT",
       "publisher": "mindmakr",
@@ -244,7 +244,7 @@
     {
       "name": "vector",
       "kind": "plugin",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "trust": "official",
       "license": "MIT",
       "publisher": "mindmakr",
