@@ -1,0 +1,194 @@
+// tj:graph — opt-in provider-agnostic graph database plugin.
+// Supports Neo4j (Community, Aura Free & AuraDB Paid) via Query API v2 (pure stdlib HTTPS) or Bolt,
+// Memgraph (Community & Cloud) via Bolt, and a zero-dependency local JSON dev store.
+// Runs out-of-process as a Python stdio MCP server (0 bytes added to tj-core, WASM, Android, or iOS).
+// Call from @server objects; always pass user input as `$param` parameters.
+
+/// Node returned by typed graph helpers.
+export type GraphNode = {
+  labels: string[],
+  props: any,
+}
+
+/// Relationship returned by typed graph helpers.
+export type GraphEdge = {
+  type: string,
+  fromId: string,
+  toId: string,
+  props: any,
+}
+
+/// Result of a parameterized read-only Cypher query.
+export type CypherResult = {
+  columns: string[],
+  rows: any[],
+  truncated: boolean,
+}
+
+/// Summary counters returned by mutating graph operations.
+export type GraphWriteResult = {
+  ok: boolean,
+  nodesCreated: number,
+  nodesDeleted: number,
+  relationshipsCreated: number,
+  relationshipsDeleted: number,
+  propertiesSet: number,
+}
+
+/// Neighbor traversal result returned by `neighbors()`.
+export type NeighborItem = {
+  node: GraphNode,
+  relType: string,
+  direction: string,
+  depth: number,
+  edgeProps: any,
+}
+
+/// Shortest-path result returned by `shortestPath()`.
+export type PathResult = {
+  found: boolean,
+  length: number,
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+}
+
+/// Schema summary returned by `schema()`.
+export type GraphSchema = {
+  labels: string[],
+  relationshipTypes: string[],
+  propertyKeys: string[],
+}
+
+/// Runs a read-only parameterized Cypher query (`$param` map).
+export async function query(
+  cypher: string,
+  params: any = {},
+): Promise<CypherResult> {
+  return await plugin("graph", "query", { cypher, params })
+}
+
+/// Runs a parameterized mutating Cypher statement (`$param` map).
+/// Requires `GRAPH_ALLOW_WRITE=1`.
+export async function write(
+  cypher: string,
+  params: any = {},
+): Promise<GraphWriteResult> {
+  return await plugin("graph", "write", { cypher, params })
+}
+
+/// Lists node labels, relationship types, and property keys in the graph.
+export async function schema(): Promise<GraphSchema> {
+  return await plugin("graph", "schema", {})
+}
+
+/// Merges a node identified by `(label, keyField, keyValue)` and sets `props`.
+/// Requires `GRAPH_ALLOW_WRITE=1`.
+export async function upsertNode(
+  label: string,
+  keyField: string,
+  keyValue: any,
+  props: any = {},
+): Promise<GraphNode> {
+  return await plugin("graph", "upsertNode", { label, keyField, keyValue, props })
+}
+
+/// Merges a directed relationship between two nodes identified by label/key/value and sets `props`.
+/// Requires `GRAPH_ALLOW_WRITE=1`.
+export async function upsertEdge(
+  fromLabel: string,
+  fromKey: string,
+  fromValue: any,
+  relType: string,
+  toLabel: string,
+  toKey: string,
+  toValue: any,
+  props: any = {},
+): Promise<GraphEdge> {
+  return await plugin("graph", "upsertEdge", {
+    fromLabel,
+    fromKey,
+    fromValue,
+    relType,
+    toLabel,
+    toKey,
+    toValue,
+    props,
+  })
+}
+
+/// Traverses neighbors around a node (`direction`: `"out"`, `"in"`, or `"both"`, `depth`: `1..=4`).
+export async function neighbors(
+  label: string,
+  keyField: string,
+  keyValue: any,
+  relTypes: string[] = [],
+  direction: string = "both",
+  depth: number = 1,
+  limit: number = 50,
+): Promise<NeighborItem[]> {
+  return await plugin("graph", "neighbors", {
+    label,
+    keyField,
+    keyValue,
+    relTypes,
+    direction,
+    depth,
+    limit,
+  })
+}
+
+/// Finds a shortest path between two nodes up to `maxHops` (`1..=10`).
+export async function shortestPath(
+  fromLabel: string,
+  fromKey: string,
+  fromValue: any,
+  toLabel: string,
+  toKey: string,
+  toValue: any,
+  relTypes: string[] = [],
+  maxHops: number = 6,
+): Promise<PathResult> {
+  return await plugin("graph", "shortestPath", {
+    fromLabel,
+    fromKey,
+    fromValue,
+    toLabel,
+    toKey,
+    toValue,
+    relTypes,
+    maxHops,
+  })
+}
+
+/// Deletes a node identified by `(label, keyField, keyValue)`.
+/// When `detach` is `true` (default), connected edges are removed too. Requires `GRAPH_ALLOW_WRITE=1`.
+export async function deleteNode(
+  label: string,
+  keyField: string,
+  keyValue: any,
+  detach: boolean = true,
+): Promise<GraphWriteResult> {
+  return await plugin("graph", "deleteNode", { label, keyField, keyValue, detach })
+}
+
+/// Deletes a directed relationship matching `(from) -[relType]-> (to)`.
+/// Requires `GRAPH_ALLOW_WRITE=1`.
+export async function deleteEdge(
+  fromLabel: string,
+  fromKey: string,
+  fromValue: any,
+  relType: string,
+  toLabel: string,
+  toKey: string,
+  toValue: any,
+): Promise<GraphWriteResult> {
+  return await plugin("graph", "deleteEdge", {
+    fromLabel,
+    fromKey,
+    fromValue,
+    relType,
+    toLabel,
+    toKey,
+    toValue,
+  })
+}

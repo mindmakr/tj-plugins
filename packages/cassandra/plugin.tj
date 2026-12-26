@@ -1,0 +1,139 @@
+// tj:cassandra — opt-in Apache Cassandra, ScyllaDB, and DataStax Astra DB companion plugin.
+// Dual backend: native CQL (`cassandra-driver` / `scylla-driver`) + pure-stdlib HTTPS Astra Data API.
+// Runs out-of-process as a Python stdio MCP server (0 bytes added to tj-core, WASM, Android, or iOS).
+// Call from @server objects; always bind caller/tenant keys as `?` parameters.
+
+/// Tabular CQL query result with column names and row arrays.
+export type QueryResult = {
+  columns: string[],
+  rows: any[][],
+  truncated: boolean,
+}
+
+/// Object-mapped CQL query result where each row is keyed by column name.
+export type QueryObjectsResult = {
+  columns: string[],
+  rows: any[],
+  truncated: boolean,
+}
+
+/// Result of a write operation (`exec`, `batch`, `astraInsert`, `astraDelete`).
+/// For CQL `exec`, `affected` is `1` when applied (or `0` for a failed lightweight transaction),
+/// because Cassandra does not return modified row counts.
+export type ExecResult = {
+  ok: boolean,
+  applied: boolean,
+  affected: number,
+}
+
+/// Column metadata returned by `tables()` and `describeTable()`.
+export type ColumnInfo = {
+  name: string,
+  type: string,
+  kind: string,
+}
+
+/// Table schema summary returned by `tables()` and `describeTable()`.
+export type TableInfo = {
+  keyspace: string,
+  name: string,
+  columns: ColumnInfo[],
+}
+
+/// Parameterized DML statement inside a `batch()` call.
+export type BatchStatement = {
+  cql: string,
+  params: any[],
+}
+
+/// Document returned by DataStax Astra DB Data API `astraFind()`.
+export type AstraDocument = {
+  id: string,
+  data: any,
+  similarity: number,
+}
+
+/// Runs a read-only parameterized CQL `SELECT` query (`?` placeholders).
+/// `ALLOW FILTERING` is blocked by default unless `CASSANDRA_ALLOW_FILTERING=1`.
+export async function query(
+  cql: string,
+  params: any[] = [],
+  consistency: string = "",
+): Promise<QueryResult> {
+  return await plugin("cassandra", "query", { cql, params, consistency })
+}
+
+/// Runs a read-only parameterized CQL `SELECT` query and returns rows as JSON objects.
+export async function queryObjects(
+  cql: string,
+  params: any[] = [],
+  consistency: string = "",
+): Promise<QueryObjectsResult> {
+  return await plugin("cassandra", "queryObjects", { cql, params, consistency })
+}
+
+/// Executes a parameterized CQL write statement (`INSERT`, `UPDATE`, `DELETE`).
+/// Requires `CASSANDRA_ALLOW_WRITE=1` (DDL additionally requires `CASSANDRA_ALLOW_DDL=1`).
+export async function exec(
+  cql: string,
+  params: any[] = [],
+  consistency: string = "",
+): Promise<ExecResult> {
+  return await plugin("cassandra", "exec", { cql, params, consistency })
+}
+
+/// Executes a batch of parameterized DML statements (max 50).
+/// `batchType` is `"logged"`, `"unlogged"`, or `"counter"`. Requires `CASSANDRA_ALLOW_WRITE=1`.
+export async function batch(
+  statements: BatchStatement[],
+  batchType: string = "logged",
+  consistency: string = "",
+): Promise<ExecResult> {
+  return await plugin("cassandra", "batch", { statements, batchType, consistency })
+}
+
+/// Lists non-system keyspaces on the connected Cassandra/ScyllaDB cluster.
+export async function keyspaces(): Promise<string[]> {
+  return await plugin("cassandra", "keyspaces", {})
+}
+
+/// Lists tables and their columns in `keyspace` (defaults to `CASSANDRA_KEYSPACE`).
+export async function tables(keyspace: string = ""): Promise<TableInfo[]> {
+  return await plugin("cassandra", "tables", { keyspace })
+}
+
+/// Describes columns and key layout for a single table.
+export async function describeTable(
+  table: string,
+  keyspace: string = "",
+): Promise<TableInfo> {
+  return await plugin("cassandra", "describeTable", { table, keyspace })
+}
+
+/// Queries a DataStax Astra DB Data API collection (supports optional `$vector` similarity search).
+export async function astraFind(
+  collection: string,
+  filter: any = null,
+  limit: number = 20,
+  vector: number[] = [],
+): Promise<AstraDocument[]> {
+  return await plugin("cassandra", "astraFind", { collection, filter, limit, vector })
+}
+
+/// Inserts documents into a DataStax Astra DB Data API collection.
+/// Requires `CASSANDRA_ALLOW_WRITE=1`.
+export async function astraInsert(
+  collection: string,
+  documents: any[],
+): Promise<ExecResult> {
+  return await plugin("cassandra", "astraInsert", { collection, documents })
+}
+
+/// Deletes documents matching a non-empty filter from a DataStax Astra DB Data API collection.
+/// Requires `CASSANDRA_ALLOW_WRITE=1`.
+export async function astraDelete(
+  collection: string,
+  filter: any,
+): Promise<ExecResult> {
+  return await plugin("cassandra", "astraDelete", { collection, filter })
+}

@@ -1,0 +1,3 @@
+# Optional for Bolt transport (Neo4j Community / AuraDB / Memgraph):
+# neo4j>=5.20.0
+# Neo4j Query API v2 (Aura Free/Paid & Neo4j 5+) and local JSON dev store use pure Python 3 stdlib.

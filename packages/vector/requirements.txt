@@ -1,0 +1,3 @@
+# Pure Python 3 standard library — zero required pip dependencies.
+# Works out of the box with Qdrant, Pinecone, Chroma v2, OpenAI/Ollama/Gemini embeddings,
+# and the local SQLite dev store.

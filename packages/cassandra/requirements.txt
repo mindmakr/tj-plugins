@@ -1,0 +1,3 @@
+# Optional for native CQL (Apache Cassandra / ScyllaDB / Astra Secure Connect Bundle):
+# cassandra-driver>=3.29.0
+# DataStax Astra DB Data API (astraFind/astraInsert/astraDelete) uses pure Python 3 stdlib.

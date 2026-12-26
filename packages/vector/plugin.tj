@@ -1,0 +1,142 @@
+// tj:vector — opt-in provider-agnostic vector & hybrid KB search plugin.
+// Supports Qdrant, Pinecone, Chroma v2, and a zero-dependency local SQLite dev store.
+// Runs out-of-process as a pure-stdlib Python stdio MCP server (0 bytes added to tj-core, WASM, Android, or iOS).
+// Call from @server objects; always scope queries with a tenant/caller metadata filter.
+
+/// Vector point with embedding, optional source text, and structured metadata.
+export type VectorPoint = {
+  id: string,
+  vector: number[],
+  text: string,
+  metadata: any,
+}
+
+/// Document to embed server-side via `upsertText()`.
+export type TextDoc = {
+  id: string,
+  text: string,
+  metadata: any,
+}
+
+/// Ranked match returned by `search()` and `searchText()`.
+export type VectorMatch = {
+  id: string,
+  score: number,
+  text: string,
+  metadata: any,
+}
+
+/// Summary metadata for a vector collection/namespace.
+export type CollectionInfo = {
+  name: string,
+  dimensions: number,
+  distance: string,
+  count: number,
+}
+
+/// Result of a write or delete operation.
+export type WriteResult = {
+  ok: boolean,
+  count: number,
+}
+
+/// Lists collections or namespaces in the configured vector backend.
+export async function collections(): Promise<CollectionInfo[]> {
+  return await plugin("vector", "collections", {})
+}
+
+/// Creates a collection (`distance`: `"cosine"`, `"dot"`, or `"euclid"`).
+/// Requires `VECTOR_ALLOW_WRITE=1`.
+export async function createCollection(
+  name: string,
+  dimensions: number,
+  distance: string = "cosine",
+): Promise<CollectionInfo> {
+  return await plugin("vector", "createCollection", { name, dimensions, distance })
+}
+
+/// Upserts vectors with optional text and metadata into `collection`.
+/// Requires `VECTOR_ALLOW_WRITE=1`.
+export async function upsert(
+  collection: string,
+  points: VectorPoint[],
+): Promise<WriteResult> {
+  return await plugin("vector", "upsert", { collection, points })
+}
+
+/// Searches `collection` by vector similarity with optional metadata filter and hybrid `queryText`.
+/// Filter supports flat equality (`{ tenant: "acme" }`) or `$eq`, `$ne`, `$in`, `$gt`, `$gte`, `$lt`, `$lte`.
+/// `minScore` applies to the raw similarity score before RRF fusion; pass `-1` (default) to disable thresholding.
+export async function search(
+  collection: string,
+  vector: number[],
+  limit: number = 10,
+  filter: any = null,
+  queryText: string = "",
+  minScore: number = -1,
+): Promise<VectorMatch[]> {
+  return await plugin("vector", "search", {
+    collection,
+    vector,
+    limit,
+    filter,
+    queryText,
+    minScore,
+  })
+}
+
+/// Fetches stored points by ID from `collection`.
+export async function get(
+  collection: string,
+  ids: string[],
+): Promise<VectorPoint[]> {
+  return await plugin("vector", "get", { collection, ids })
+}
+
+/// Deletes points by ID from `collection`.
+/// Requires `VECTOR_ALLOW_WRITE=1`.
+export async function deleteByIds(
+  collection: string,
+  ids: string[],
+): Promise<WriteResult> {
+  return await plugin("vector", "deleteByIds", { collection, ids })
+}
+
+/// Deletes points matching a non-empty structured metadata `filter` from `collection`.
+/// Remote backends (Qdrant, Pinecone, Chroma) may return `count: 0` when they do not report deleted counts.
+/// Requires `VECTOR_ALLOW_WRITE=1`.
+export async function deleteByFilter(
+  collection: string,
+  filter: any,
+): Promise<WriteResult> {
+  return await plugin("vector", "deleteByFilter", { collection, filter })
+}
+
+/// Embeds `docs` via `VECTOR_EMBED_URL` + `VECTOR_EMBED_MODEL` and upserts them into `collection`.
+/// Requires `VECTOR_ALLOW_WRITE=1`.
+export async function upsertText(
+  collection: string,
+  docs: TextDoc[],
+): Promise<WriteResult> {
+  return await plugin("vector", "upsertText", { collection, docs })
+}
+
+/// Embeds `query` via `VECTOR_EMBED_URL` + `VECTOR_EMBED_MODEL` and searches `collection`.
+/// Set `hybrid` to `true` (default) to combine semantic score with BM25/RRF keyword matching.
+export async function searchText(
+  collection: string,
+  query: string,
+  limit: number = 10,
+  filter: any = null,
+  hybrid: boolean = true,
+  minScore: number = -1,
+): Promise<VectorMatch[]> {
+  return await plugin("vector", "searchText", {
+    collection,
+    query,
+    limit,
+    filter,
+    hybrid,
+    minScore,
+  })
+}
