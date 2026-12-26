@@ -143,10 +143,12 @@ class CqlGuardTests(unittest.TestCase):
 
         # Literal '?' inside quotes and dollar strings must not count as placeholders.
         _, bound2 = mcp_server.validate_read_only_cql(
-            "SELECT 'a?b', $$c?d$$ FROM orders WHERE id = ? ORDER BY ts DESC",
+            "SELECT 'a?b', $$c?d$$ FROM orders WHERE id = ? ORDER BY ts DESC; -- trailing comment",
             ["o1"],
         )
         self.assertEqual(bound2, ["o1"])
+        cleaned_semi, _ = mcp_server.validate_read_only_cql("SELECT * FROM orders; -- trailing comment", [])
+        self.assertEqual(cleaned_semi, "SELECT * FROM orders")
 
         # Regression: valid DDL with `list<text>` is permitted when ALLOW_DDL=1.
         mcp_server.validate_write_cql(
@@ -358,6 +360,16 @@ class CassandraMcpAndAstraTests(unittest.TestCase):
         self.assertEqual(desc["name"], "orders")
         self.assertEqual(desc["columns"][0]["kind"], "partition_key")
 
+        # Regression: replace_one_if_newer handles DOCUMENT_ALREADY_EXISTS cleanly as False.
+        rep_opener = FakeOpener(
+            lambda url, body: {"errors": [{"errorCode": "DOCUMENT_ALREADY_EXISTS", "message": "conflict"}]}
+        )
+        rep_astra = mcp_server.AstraDataClient(
+            {"ASTRA_DB_API_ENDPOINT": "https://db.apps.astra.datastax.com", "ASTRA_DB_APPLICATION_TOKEN": "tok"},
+            opener=rep_opener,
+        )
+        self.assertFalse(rep_astra.replace_one_if_newer("tj_objects", "Order/1", 1, {"_id": "Order/1", "seq": 1}))
+
         init = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "tinyjump-cassandra")
 
@@ -436,6 +448,20 @@ class CassandraWebhookSinkTests(unittest.TestCase):
         store["Order/null"] = {"_id": "Order/null", "seq": None, "deleted": False}
         with self.assertRaises(RuntimeError):
             asink.ingest("a-null-seq", {"event": "changed", "object": "Order/null", "seq": 1, "state": {"ok": True}})
+        # Regression: stored_seq < incoming seq after failed replace also raises RuntimeError to retry.
+        store["Order/low"] = {"_id": "Order/low", "seq": 1, "deleted": False}
+        orig_rep = asink.client.replace_one_if_newer
+        asink.client.replace_one_if_newer = lambda *a, **kw: False
+        try:
+            with self.assertRaises(RuntimeError):
+                asink.ingest("a-low-seq", {"event": "changed", "object": "Order/low", "seq": 5, "state": {"ok": True}})
+        finally:
+            asink.client.replace_one_if_newer = orig_rep
+        # Regression: oversize or control-char X-TinyJump-Delivery rejected.
+        with self.assertRaises(ValueError):
+            asink.ingest("x" * 257, {"event": "emit", "object": "Order/1", "name": "bad"})
+        with self.assertRaises(ValueError):
+            asink.ingest("bad\nid", {"event": "emit", "object": "Order/1", "name": "bad"})
 
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), webhook_sink.make_handler(sink, secret, 300))
         port = httpd.server_address[1]

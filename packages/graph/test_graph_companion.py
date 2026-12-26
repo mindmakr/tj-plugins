@@ -93,6 +93,8 @@ class CypherGuardTests(unittest.TestCase):
             "CREATE OR REPLACE USER mallory SET PASSWORD 'x'",
             "CREATE FULLTEXT INDEX idx FOR (n:User) ON EACH [n.name]",
             "CREATE VECTOR INDEX vidx FOR (n:Doc) ON (n.emb)",
+            "CREATE KAFKA STREAM s TOPICS t TRANSFORM m",
+            "CREATE PULSAR STREAM s TOPICS t TRANSFORM m",
             "CREATE DATABASE evil",
             "SHOW USERS",
         ):
@@ -251,7 +253,100 @@ class Neo4jHttpAndWebhookTests(unittest.TestCase):
         r_del = wsink.ingest("cy-3", {"event": "changed", "object": "Product/p1", "seq": 3, "state": None})
         self.assertTrue(r_del["deleted"])
         self.assertIn("REMOVE n:Product", writes[3][0])
+        self.assertIn("RETURN DISTINCT shouldApply", writes[3][0])
         self.assertTrue(wsink.ingest("cy-4", {"event": "emit", "object": "Product/p1", "name": "late"})["purged"])
+
+        # Regression: mocked BoltGraphBackend covers query/write, Memgraph schema fallback, and *BFS shortestPath fallback.
+        import types
+        from unittest import mock
+
+        class _FakeSummary:
+            counters = types.SimpleNamespace(
+                nodes_created=1, nodes_deleted=0, relationships_created=0, relationships_deleted=0, properties_set=1
+            )
+
+        class _FakeRes:
+            def __init__(self, rows, keys):
+                self._rows = rows
+                self._keys = keys
+
+            def keys(self):
+                return self._keys
+
+            def __iter__(self):
+                return iter(self._rows)
+
+            def consume(self):
+                return _FakeSummary()
+
+        class _FakeTx:
+            def __init__(self, log):
+                self.log = log
+
+            def run(self, query, params):
+                q_str = getattr(query, "text", str(query))
+                self.log.append(q_str)
+                if "CALL db.labels()" in q_str:
+                    raise RuntimeError("Unknown procedure db.labels")
+                if "shortestPath(" in q_str:
+                    raise RuntimeError("Unknown function shortestPath")
+                if "UNWIND labels(n)" in q_str:
+                    return _FakeRes([{"l": "User"}], ["l"])
+                if "DISTINCT type(r)" in q_str:
+                    return _FakeRes([{"t": "FOLLOWS"}], ["t"])
+                if "UNWIND keys(n)" in q_str:
+                    return _FakeRes([{"k": "id"}], ["k"])
+                if "*BFS" in q_str:
+                    return _FakeRes([{"len": 1, "nodes": [], "edges": []}], ["len", "nodes", "edges"])
+                return _FakeRes([{"n": 1}], ["n"])
+
+        class _FakeSession:
+            def __init__(self, log):
+                self.log = log
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute_read(self, fn):
+                return fn(_FakeTx(self.log))
+
+            def execute_write(self, fn):
+                return fn(_FakeTx(self.log))
+
+        class _FakeDriver:
+            def __init__(self):
+                self.log = []
+                self.closed = False
+
+            def session(self, database=None):
+                return _FakeSession(self.log)
+
+            def close(self):
+                self.closed = True
+
+        fake_neo4j = types.ModuleType("neo4j")
+        fake_driver = _FakeDriver()
+
+        class _FakeQuery:
+            def __init__(self, text, timeout=None):
+                self.text = text
+                self.timeout = timeout
+
+        fake_neo4j.GraphDatabase = types.SimpleNamespace(driver=lambda *a, **kw: fake_driver)
+        fake_neo4j.basic_auth = lambda u, p: (u, p)
+        fake_neo4j.bearer_auth = lambda t: ("bearer", t)
+        fake_neo4j.Query = _FakeQuery
+        with mock.patch.dict(sys.modules, {"neo4j": fake_neo4j}):
+            bbe = mcp_server.BoltGraphBackend(
+                {"GRAPH_URL": "bolt://127.0.0.1:7687", "GRAPH_USER": "neo4j", "GRAPH_PASSWORD": "pw"}
+            )
+            self.assertEqual(bbe.schema()["labels"], ["User"])
+            self.assertTrue(bbe.shortest_path("User", "id", "a", "User", "id", "b", [], 3)["found"])
+            bbe.close()
+            self.assertTrue(fake_driver.closed)
 
         # Regression: Neo4jHttpBackend redacts Basic b64 and raw secrets BEFORE truncating at 400 chars.
         import base64
@@ -311,6 +406,31 @@ class Neo4jHttpAndWebhookTests(unittest.TestCase):
             self.assertEqual([e for e in backend.data["events"] if e.get("object_key") == "Product/p1"], [])
             self.assertTrue(sink.ingest("d-late-emit", {"event": "emit", "object": "Product/p1", "name": "late"})["purged"])
             self.assertTrue(sink.ingest("d-late-seq", {"event": "changed", "object": "Product/p1", "seq": 2, "state": {"title": "Ghost"}})["stale"])
+
+            # Regression: _prune_local_history evicts oldest received_at even after alphabetical sort_keys reload.
+            backend.data["deliveries"] = {
+                "0_newest": {"received_at": 9999999999},
+                **{f"z_{i:04d}": {"received_at": i} for i in range(webhook_sink.MAX_LOCAL_HISTORY)},
+            }
+            sink._prune_local_history()
+            self.assertIn("0_newest", backend.data["deliveries"])
+            self.assertNotIn("z_0000", backend.data["deliveries"])
+
+            # Regression: _save() failure rolls back in-memory state cleanly.
+            before_nodes = dict(backend.data["nodes"])
+            orig_save = backend._save
+
+            def _boom():
+                raise OSError("disk full")
+
+            backend._save = _boom
+            try:
+                with self.assertRaises(OSError):
+                    sink.ingest("d-disk-full", {"event": "changed", "object": "Product/p99", "seq": 1, "state": {"title": "Fail"}})
+            finally:
+                backend._save = orig_save
+            self.assertEqual(backend.data["nodes"], before_nodes)
+            self.assertNotIn("d-disk-full", backend.data["deliveries"])
 
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), webhook_sink.make_handler(sink, secret, 300))
             port = httpd.server_address[1]

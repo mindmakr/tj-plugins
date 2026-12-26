@@ -92,7 +92,7 @@ ADMIN_TOKENS = frozenset(
 )
 
 ADMIN_CREATE_TARGETS = frozenset(
-    {"USER", "ROLE", "DATABASE", "ALIAS", "INDEX", "CONSTRAINT", "PRIVILEGE", "PRIVILEGES", "SERVER", "TRIGGER"}
+    {"USER", "ROLE", "DATABASE", "ALIAS", "INDEX", "CONSTRAINT", "PRIVILEGE", "PRIVILEGES", "SERVER", "TRIGGER", "STREAM"}
 )
 ADMIN_CREATE_MODIFIERS = frozenset(
     {
@@ -111,6 +111,8 @@ ADMIN_CREATE_MODIFIERS = frozenset(
         "NODE",
         "RELATIONSHIP",
         "EDGE",
+        "KAFKA",
+        "PULSAR",
     }
 )
 DB_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,62}\Z")
@@ -1646,7 +1648,7 @@ class GraphMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-graph", "version": "1.0.1"},
+                    "serverInfo": {"name": "tinyjump-graph", "version": "1.0.2"},
                 },
             }
 

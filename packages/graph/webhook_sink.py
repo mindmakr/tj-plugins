@@ -49,8 +49,19 @@ CONSTRAINT_CYPHER: tuple[str, ...] = (
 )
 
 
+class _PayloadError(ValueError):
+    """Distinguishes caller payload errors (HTTP 400) from backend failures (HTTP 500)."""
+
+
+def _validate_delivery_id(raw: str | None) -> str:
+    did = (raw or "").strip() or f"auto_{uuid.uuid4().hex}"
+    if len(did) > 256 or any(ord(ch) < 32 or ord(ch) > 126 for ch in did):
+        raise _PayloadError("invalid X-TinyJump-Delivery header")
+    return did
+
+
 def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"invalid JSON constant: {token}")
+    raise _PayloadError(f"invalid JSON constant: {token}")
 
 
 def sign_payload(secret: bytes, timestamp: int, raw_body: bytes) -> str:
@@ -179,24 +190,25 @@ class GraphWebhookSink:
     def ingest(self, delivery_id: str | None, payload: Mapping[str, Any]) -> dict[str, Any]:
         event_type = payload.get("event")
         if event_type not in ("changed", "emit"):
-            raise ValueError(f"unsupported webhook event type: {event_type!r}")
+            raise _PayloadError(f"unsupported webhook event type: {event_type!r}")
         object_key = payload.get("object", "")
-        class_name, object_id = split_object_key(object_key)
+        try:
+            class_name, object_id = split_object_key(object_key)
+        except ValueError as exc:
+            raise _PayloadError(str(exc)) from exc
         if not SAFE_LABEL_RE.match(class_name):
-            raise ValueError(f"invalid class label in object key: {class_name!r}")
+            raise _PayloadError(f"invalid class label in object key: {class_name!r}")
         received_at = int(self.clock())
-        did = (delivery_id or "").strip() or f"auto_{uuid.uuid4().hex}"
-        if len(did) > 256:
-            raise ValueError("X-TinyJump-Delivery exceeds max length (256)")
+        did = _validate_delivery_id(delivery_id)
 
         # Validate event-specific payload BEFORE mutating any delivery or graph state.
         if event_type == "changed":
             seq = payload.get("seq")
             if not isinstance(seq, int) or isinstance(seq, bool):
-                raise ValueError("changed webhook payload requires integer 'seq'")
+                raise _PayloadError("changed webhook payload requires integer 'seq'")
             state = payload.get("state")
             if state is not None and not isinstance(state, Mapping):
-                raise ValueError("changed webhook 'state' must be an object or null")
+                raise _PayloadError("changed webhook 'state' must be an object or null")
 
         with self.lock:
             if self._is_local():
@@ -217,7 +229,12 @@ class GraphWebhookSink:
         deliveries = self.backend.data.get("deliveries", {})
         if len(deliveries) > MAX_LOCAL_HISTORY:
             excess = len(deliveries) - MAX_LOCAL_HISTORY
-            for k in list(deliveries.keys())[:excess]:
+            # Sort by received_at so post-reload alphabetical sort_keys never evicts newest deliveries.
+            oldest = sorted(
+                deliveries.items(),
+                key=lambda kv: (kv[1].get("received_at", 0) if isinstance(kv[1], Mapping) else 0, kv[0]),
+            )[:excess]
+            for k, _ in oldest:
                 del deliveries[k]
 
     def _ingest_local(
@@ -351,7 +368,7 @@ class GraphWebhookSink:
                     "FOREACH (_ IN CASE WHEN shouldApply AND r IS NOT NULL THEN [1] ELSE [] END | DELETE r) "
                     "WITH DISTINCT shouldApply "
                     + purge_clause
-                    + "RETURN shouldApply"
+                    + "RETURN DISTINCT shouldApply"
                 )
                 rows = self._run_cypher_rows(cypher, {"did": did, "key": object_key, "seq": seq, "ts": received_at})
                 if not rows and hasattr(self.backend, "write_rows"):
@@ -489,11 +506,19 @@ def make_handler(sink: GraphWebhookSink, secret: bytes, max_age_secs: int) -> ty
                     self._send(401, {"error": str(exc)})
                     return
                 try:
+                    did_all = self.headers.get_all("X-TinyJump-Delivery") or []
+                    if len(did_all) > 1:
+                        raise _PayloadError("duplicate X-TinyJump-Delivery header")
+                    did_hdr = did_all[0] if did_all else None
                     payload = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
                     if not isinstance(payload, dict):
-                        raise ValueError("webhook body must be a JSON object")
-                    result = sink.ingest(self.headers.get("X-TinyJump-Delivery"), payload)
+                        raise _PayloadError("webhook body must be a JSON object")
                 except (ValueError, RecursionError) as exc:
+                    self._send(400, {"error": str(exc)})
+                    return
+                try:
+                    result = sink.ingest(did_hdr, payload)
+                except _PayloadError as exc:
                     self._send(400, {"error": str(exc)})
                     return
                 except Exception as exc:  # noqa: BLE001
@@ -505,8 +530,9 @@ def make_handler(sink: GraphWebhookSink, secret: bytes, max_age_secs: int) -> ty
                 slots.release()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            path_only = self.path.split("?", 1)[0]
-            sys.stderr.write(f"[tj-graph-sink] {self.command} {path_only}\n")
+            cmd = getattr(self, "command", "-") or "-"
+            path_only = str(getattr(self, "path", "-") or "-").split("?", 1)[0]
+            sys.stderr.write(f"[tj-graph-sink] {cmd} {path_only}\n")
 
     return Handler
 
@@ -516,7 +542,7 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> int:
-    from mcp_server import build_backend
+    from mcp_server import build_backend, is_loopback_host
 
     secret = os.environ.get("GRAPH_WEBHOOK_SECRET", "").encode("utf-8")
     if len(secret) < MIN_SECRET_LEN:
@@ -525,6 +551,15 @@ def main() -> int:
     listen = os.environ.get("GRAPH_WEBHOOK_LISTEN", "127.0.0.1:9598")
     host, port, is_ipv6 = parse_listen_addr(listen)
     env = dict(os.environ)
+    if (
+        not is_loopback_host(host)
+        and env.get("TJ_TLS_TERMINATED", "") != "1"
+        and env.get("GRAPH_ALLOW_INSECURE", "") != "1"
+    ):
+        sys.stderr.write(
+            "refusing non-loopback plain HTTP listener (set TJ_TLS_TERMINATED=1 behind TLS or GRAPH_ALLOW_INSECURE=1)\n"
+        )
+        return 1
     backend = build_backend(env)
     httpd = None
     try:

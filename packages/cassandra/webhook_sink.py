@@ -71,6 +71,18 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"invalid JSON constant: {token}")
 
 
+def _is_duplicate_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "already exists" in msg or "duplicate" in msg or "document_already_exists" in msg
+
+
+def _validate_delivery_id(raw: str | None) -> str:
+    did = (raw or "").strip() or f"auto_{uuid.uuid4().hex}"
+    if len(did) > 256 or any(ord(ch) < 32 or ord(ch) > 126 for ch in did):
+        raise ValueError("invalid X-TinyJump-Delivery header")
+    return did
+
+
 def sign_payload(secret: bytes, timestamp: int, raw_body: bytes) -> str:
     msg = f"{timestamp}.".encode("ascii") + raw_body
     digest = hmac.new(secret, msg, hashlib.sha256).hexdigest()
@@ -251,7 +263,7 @@ class CassandraWebhookSink:
         object_key = payload.get("object", "")
         class_name, object_id = split_object_key(object_key)
         received_at = int(self.clock())
-        did = (delivery_id or "").strip() or f"auto_{uuid.uuid4().hex}"
+        did = _validate_delivery_id(delivery_id)
         payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
         # Validate event-specific payload BEFORE touching any database table.
@@ -303,8 +315,8 @@ class CassandraWebhookSink:
                         stored_seq = int(raw_seq) if raw_seq is not None else None
                     # Only skip step 2 when a strictly newer seq is already stored.
                     # If stored_seq == seq, this is a retry after a transient step-2 failure.
-                    if stored_seq is None:
-                        raise RuntimeError(f"object {object_key!r} exists with null seq; retrying")
+                    if stored_seq is None or stored_seq < seq:
+                        raise RuntimeError(f"object {object_key!r} seq mismatch (stored={stored_seq}, incoming={seq}); retrying")
                     if stored_seq > seq:
                         self._exec(
                             "INSERT INTO tj_deliveries (delivery_id, received_at) VALUES (?, ?) IF NOT EXISTS",
@@ -403,8 +415,7 @@ class AstraWebhookSink:
         try:
             self.client.insert_many("tj_deliveries", [{"_id": did, "received_at": received_at}])
         except RuntimeError as exc:
-            msg = str(exc).lower()
-            if "already exists" not in msg and "duplicate" not in msg:
+            if not _is_duplicate_error(exc):
                 raise
 
     def ingest(self, delivery_id: str | None, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -414,7 +425,7 @@ class AstraWebhookSink:
         object_key = payload.get("object", "")
         class_name, object_id = split_object_key(object_key)
         received_at = int(self.clock())
-        did = (delivery_id or "").strip() or f"auto_{uuid.uuid4().hex}"
+        did = _validate_delivery_id(delivery_id)
 
         payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
         if event_type == "changed":
@@ -446,8 +457,8 @@ class AstraWebhookSink:
                 if not applied:
                     current = self.client.find("tj_objects", {"_id": object_key}, 1, [])
                     stored_seq = int(current[0]["data"]["seq"]) if (current and current[0]["data"].get("seq") is not None) else None
-                    if stored_seq is None:
-                        raise RuntimeError(f"object {object_key!r} exists with null seq; retrying")
+                    if stored_seq is None or stored_seq < seq:
+                        raise RuntimeError(f"object {object_key!r} seq mismatch (stored={stored_seq}, incoming={seq}); retrying")
                     if stored_seq > seq:
                         self._record_delivery(did, received_at)
                         return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
@@ -469,8 +480,7 @@ class AstraWebhookSink:
                             ],
                         )
                     except RuntimeError as exc:
-                        msg = str(exc).lower()
-                        if "already exists" not in msg and "duplicate" not in msg:
+                        if not _is_duplicate_error(exc):
                             raise
                 self._record_delivery(did, received_at)
                 return {"ok": True, "duplicate": False, "deliveryId": did}
@@ -495,8 +505,7 @@ class AstraWebhookSink:
                     ],
                 )
             except RuntimeError as exc:
-                msg = str(exc).lower()
-                if "already exists" not in msg and "duplicate" not in msg:
+                if not _is_duplicate_error(exc):
                     raise
             if self.purge_on_delete:
                 after = self.client.find("tj_objects", {"_id": object_key}, 1, [])
@@ -579,10 +588,14 @@ def make_handler(sink: Any, secret: bytes, max_age_secs: int) -> type[BaseHTTPRe
                     self._send(401, {"error": str(exc)})
                     return
                 try:
+                    did_all = self.headers.get_all("X-TinyJump-Delivery") or []
+                    if len(did_all) > 1:
+                        raise ValueError("duplicate X-TinyJump-Delivery header")
+                    did_hdr = did_all[0] if did_all else None
                     payload = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
                     if not isinstance(payload, dict):
                         raise ValueError("webhook body must be a JSON object")
-                    result = sink.ingest(self.headers.get("X-TinyJump-Delivery"), payload)
+                    result = sink.ingest(did_hdr, payload)
                 except (ValueError, RecursionError) as exc:
                     self._send(400, {"error": str(exc)})
                     return
@@ -595,8 +608,9 @@ def make_handler(sink: Any, secret: bytes, max_age_secs: int) -> type[BaseHTTPRe
                 slots.release()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            path_only = self.path.split("?", 1)[0]
-            sys.stderr.write(f"[tj-cassandra-sink] {self.command} {path_only}\n")
+            cmd = getattr(self, "command", "-") or "-"
+            path_only = str(getattr(self, "path", "-") or "-").split("?", 1)[0]
+            sys.stderr.write(f"[tj-cassandra-sink] {cmd} {path_only}\n")
 
     return Handler
 
@@ -606,7 +620,7 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> int:
-    from mcp_server import AstraDataClient, connect_cassandra, parse_timeout_ms
+    from mcp_server import AstraDataClient, connect_cassandra, is_loopback_host, parse_timeout_ms
 
     secret = os.environ.get("CASSANDRA_WEBHOOK_SECRET", "").encode("utf-8")
     if len(secret) < MIN_SECRET_LEN:
@@ -615,6 +629,15 @@ def main() -> int:
     listen = os.environ.get("CASSANDRA_WEBHOOK_LISTEN", "127.0.0.1:9597")
     host, port, is_ipv6 = parse_listen_addr(listen)
     env = dict(os.environ)
+    if (
+        not is_loopback_host(host)
+        and env.get("TJ_TLS_TERMINATED", "") != "1"
+        and env.get("CASSANDRA_ALLOW_INSECURE", "") != "1"
+    ):
+        sys.stderr.write(
+            "refusing non-loopback plain HTTP listener (set TJ_TLS_TERMINATED=1 behind TLS or CASSANDRA_ALLOW_INSECURE=1)\n"
+        )
+        return 1
     purge = env.get("PURGE_ON_DELETE", "") == "1"
     timeout_secs = parse_timeout_ms(env.get("CASSANDRA_TIMEOUT_MS")) / 1000.0
     session = None

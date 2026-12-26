@@ -212,6 +212,23 @@ class RemoteBackendAndEmbedTests(unittest.TestCase):
         self.assertEqual(phits[0]["id"], "d1")
         self.assertEqual(po.requests[1][3]["filter"], {"tenant": {"$eq": "a"}})
 
+        # Regression: PineconeBackend.get chunks by encoded query-string byte budget (<= 4096 bytes).
+        long_ids = [f"id-{i:02d}-" + ("x" * 240) for i in range(25)]
+        fetched_urls: list[str] = []
+
+        def pf_handler(method, url, body):
+            fetched_urls.append(url)
+            return {"vectors": {}}
+
+        pb_fetch = mcp_server.PineconeBackend(
+            {"PINECONE_HOST": "https://idx.svc.pinecone.io", "PINECONE_API_KEY": "pc-secret"},
+            opener=FakeOpener(pf_handler),
+        )
+        pb_fetch.get("ns1", long_ids)
+        self.assertGreater(len(fetched_urls), 1)
+        for u in fetched_urls:
+            self.assertLessEqual(len(u.split("?", 1)[1]), 4096)
+
         def c_handler(method, url, body):
             if method == "GET" and url.endswith("/collections/kb"):
                 return {"id": "cid-1", "name": "kb", "metadata": {"hnsw:space": "l2"}}
@@ -446,6 +463,11 @@ class VectorWebhookSinkTests(unittest.TestCase):
                     self.assertEqual(resp5.status, 413)
                     resp5.read()
                     conn.close()
+
+                    # Regression: Handler.log_message tolerates malformed requests missing command/path.
+                    handler_cls = webhook_sink.make_handler(sink, secret, 300)
+                    bare = object.__new__(handler_cls)
+                    bare.log_message("bad request %s", "line")
                 finally:
                     httpd.shutdown()
                     httpd.server_close()

@@ -70,7 +70,7 @@ pip install "neo4j>=5.20.0"
 
 ## Safety defaults (fail closed)
 
-- **Read-only by default:** `write`, `upsertNode`, `upsertEdge`, `deleteNode`, and `deleteEdge` are refused unless `GRAPH_ALLOW_WRITE=1`. Admin/procedure/file Cypher (`CALL`, `DROP`, `ALTER`, `RENAME`, `COPY`, `REALLOCATE`, `DEALLOCATE`, `SHOW`, `ENABLE`, `DISABLE`, `LOAD`, `CSV`, `PERIODIC`, `GRANT`, `REVOKE`, `DENY`, `USE`, `TERMINATE`) additionally requires `GRAPH_ALLOW_ADMIN=1`. Use a least-privilege DB role in production.
+- **Read-only by default:** `write`, `upsertNode`, `upsertEdge`, `deleteNode`, and `deleteEdge` are refused unless `GRAPH_ALLOW_WRITE=1`. Admin/procedure/file/stream Cypher (`CALL`, `DROP`, `ALTER`, `RENAME`, `COPY`, `REALLOCATE`, `DEALLOCATE`, `SHOW`, `ENABLE`, `DISABLE`, `LOAD`, `CSV`, `PERIODIC`, `GRANT`, `REVOKE`, `DENY`, `USE`, `TERMINATE`, `STOP`, `START`, and `CREATE [modifiers] USER|ROLE|DATABASE|ALIAS|INDEX|CONSTRAINT|PRIVILEGE|PRIVILEGES|SERVER|TRIGGER|STREAM`, including Memgraph `CREATE KAFKA|PULSAR STREAM`) additionally requires `GRAPH_ALLOW_ADMIN=1`. Use a least-privilege DB role in production.
 - **Strict Cypher lexer:** parses `'...'`, `"..."`, `` `...` `` identifiers, `//` (CR/LF), and `/* ... */` comments; skips `.prop` and `$param` names from keyword scans; rejects multi-statement Cypher and blocks `CALL`, `INSERT`, and all write keywords in read-only `query()`.
 - **TLS & redirects:** non-loopback HTTP requires `https://` and non-loopback Bolt requires `bolt+s://`, `bolt+ssc://`, `neo4j+s://`, or `neo4j+ssc://` unless `GRAPH_ALLOW_INSECURE=1`. All HTTP 3xx redirects are refused so credentials cannot leak.
 - **Strict identifiers & bounds:** labels, relationship types, property keys, and parameter keys are validated against `^[A-Za-z_][A-Za-z0-9_]{0,63}\Z`. Key values cannot be `null`, and `upsertNode` strips/rejects conflicting `props[keyField]`. `neighbors()` bounds `depth` `1..=4` and `limit` `1..=500`; `shortestPath()` bounds `maxHops` `1..=10`; `GRAPH_MAX_ROWS` defaults to `1000` (max `10000`).
@@ -104,9 +104,11 @@ const path = await shortestPath("User", "id", caller.id, "Product", "id", "sku-9
 
 Webhook sink environment variables:
 - `GRAPH_WEBHOOK_SECRET` (required, >= 16 bytes)
-- `GRAPH_WEBHOOK_LISTEN` (default `127.0.0.1:9598`, supports IPv6 `[::1]:9598`)
+- `GRAPH_WEBHOOK_LISTEN` (default `127.0.0.1:9598`, supports IPv6 `[::1]:9598`; non-loopback binds require `TJ_TLS_TERMINATED=1` behind a TLS proxy or `GRAPH_ALLOW_INSECURE=1`)
 - `WEBHOOK_MAX_AGE_SECS` (default `300`, max `3600`)
+- `GRAPH_ENSURE_CONSTRAINTS` (default `1`; runs idempotent uniqueness constraint DDL when `GRAPH_ALLOW_ADMIN=1`, else warns on stderr)
 - Backend vars: `GRAPH_BACKEND`, `GRAPH_URL`, `GRAPH_DATABASE`, `GRAPH_USER`, `GRAPH_PASSWORD`, `GRAPH_BEARER_TOKEN`, or `GRAPH_LOCAL_FILE`
+- Note: `shortestPath()` returns `elementId()` values for `edge.fromId`/`toId` on Neo4j/Bolt and internal JSON key strings on the `local` dev store; `upsertEdge()` returns `str(fromValue)`/`str(toValue)` across all backends.
 - `PURGE_ON_DELETE=1` to detach all relationships, replace the object node with a minimal `{id, seq, deleted: true}` tombstone (stripping the secondary `:<Class>` label, dropping late `emit`s and stale `changed` resurrections), and delete `:TjEvent` history for erased objects. In local mode, mirrored objects use label `"TjObject"` with key field `"id"`.
 - For concurrent multi-replica Cypher deployments, create uniqueness constraints on `:TjDelivery(id)` and `:TjObject(id)` (or run once with `GRAPH_ALLOW_ADMIN=1` so `ensure_constraints()` creates them automatically).
 

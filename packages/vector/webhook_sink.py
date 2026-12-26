@@ -143,6 +143,18 @@ def extract_text(state: Mapping[str, Any], fields: tuple[str, ...]) -> str:
     return "\n\n".join(parts)
 
 
+def _chmod_private_sqlite(raw_path: str) -> None:
+    if os.name != "posix" or raw_path == ":memory:":
+        return
+    for suffix in ("", "-wal", "-shm"):
+        target = Path(f"{raw_path}{suffix}")
+        try:
+            if target.exists() and not target.is_symlink():
+                os.chmod(target, 0o600)
+        except OSError:
+            pass
+
+
 class VectorWebhookSink:
     """Thread-safe webhook sink projecting tinyjump object changes into a vector backend."""
 
@@ -176,6 +188,7 @@ class VectorWebhookSink:
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA synchronous=FULL")
         self.con.execute("PRAGMA secure_delete=ON")
+        _chmod_private_sqlite(safe_path)
         self.con.execute(
             """
             CREATE TABLE IF NOT EXISTS tj_deliveries (
@@ -469,8 +482,9 @@ def make_handler(sink: VectorWebhookSink, secret: bytes, max_age_secs: int) -> t
                 slots.release()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            path_only = self.path.split("?", 1)[0]
-            sys.stderr.write(f"[tj-vector-sink] {self.command} {path_only}\n")
+            cmd = getattr(self, "command", "-") or "-"
+            path_only = str(getattr(self, "path", "-") or "-").split("?", 1)[0]
+            sys.stderr.write(f"[tj-vector-sink] {cmd} {path_only}\n")
 
     return Handler
 
@@ -480,7 +494,7 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> int:
-    from mcp_server import EmbeddingClient, LocalVectorBackend, build_backend
+    from mcp_server import EmbeddingClient, LocalVectorBackend, build_backend, is_loopback_host
 
     secret = os.environ.get("VECTOR_WEBHOOK_SECRET", "").encode("utf-8")
     if len(secret) < MIN_SECRET_LEN:
@@ -489,6 +503,15 @@ def main() -> int:
     listen = os.environ.get("VECTOR_WEBHOOK_LISTEN", "127.0.0.1:9596")
     host, port, is_ipv6 = parse_listen_addr(listen)
     env = dict(os.environ)
+    if (
+        not is_loopback_host(host)
+        and env.get("TJ_TLS_TERMINATED", "") != "1"
+        and env.get("VECTOR_ALLOW_INSECURE", "") != "1"
+    ):
+        sys.stderr.write(
+            "refusing non-loopback plain HTTP listener (set TJ_TLS_TERMINATED=1 behind TLS or VECTOR_ALLOW_INSECURE=1)\n"
+        )
+        return 1
     backend = build_backend(env)
     embedder = EmbeddingClient(env) if env.get("VECTOR_EMBED_URL", "").strip() else None
     text_fields = tuple(

@@ -14,7 +14,7 @@ Set `VECTOR_BACKEND` (`local` | `qdrant` | `pinecone` | `chroma`), or let it aut
 | `pinecone` (data plane) | `PINECONE_HOST`, `PINECONE_API_KEY` | `VECTOR_ALLOW_WRITE`, `VECTOR_ALLOW_INSECURE`, `VECTOR_TIMEOUT_MS` |
 | `chroma` (v2 REST API) | `CHROMA_URL` | `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`, `VECTOR_ALLOW_WRITE`, `VECTOR_ALLOW_INSECURE`, `VECTOR_TIMEOUT_MS` |
 
-> Note: `ChromaBackend.collections()` always returns `dimensions: 0, count: 0` because Chroma v2's collection listing endpoint omits vector dimensions and counts.
+> Note: `ChromaBackend.collections()` always returns `dimensions: 0, count: 0` (Chroma v2's list endpoint omits them), `ChromaBackend.create_collection()` uses `get_or_create: True` without mismatch checking, and `PineconeBackend.collections()` reports `"distance": "cosine"` (`/describe_index_stats` omits the index metric).
 
 Optional embeddings endpoint (for `upsertText` / `searchText` and `webhook_sink.py`):
 - `VECTOR_EMBED_URL` — e.g. `https://api.openai.com/v1/embeddings`, `http://127.0.0.1:11434/v1/embeddings`, or `https://generativelanguage.googleapis.com/v1beta/openai/embeddings`
@@ -106,7 +106,7 @@ const matches = await searchText(
 
 Environment variables for `webhook_sink.py`:
 - `VECTOR_WEBHOOK_SECRET` (required, >= 16 bytes)
-- `VECTOR_WEBHOOK_LISTEN` (default `127.0.0.1:9596`, supports IPv6 `[::1]:9596`)
+- `VECTOR_WEBHOOK_LISTEN` (default `127.0.0.1:9596`, supports IPv6 `[::1]:9596`; non-loopback binds require `TJ_TLS_TERMINATED=1` behind a TLS proxy or `VECTOR_ALLOW_INSECURE=1`)
 - `WEBHOOK_MAX_AGE_SECS` (default `300`, max `3600`)
 - `VECTOR_COLLECTION` (default `tj_objects`)
 - `VECTOR_TEXT_FIELDS` (default `title,body,text,summary,description,content`)

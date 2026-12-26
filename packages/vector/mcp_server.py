@@ -615,6 +615,18 @@ class EmbeddingClient:
         return [by_index[i] for i in range(len(texts))]
 
 
+def _chmod_private_sqlite(path: Path) -> None:
+    if os.name != "posix":
+        return
+    for suffix in ("", "-wal", "-shm"):
+        target = Path(f"{path}{suffix}")
+        try:
+            if target.exists() and not target.is_symlink():
+                os.chmod(target, 0o600)
+        except OSError:
+            pass
+
+
 class LocalVectorBackend:
     """Zero-dependency SQLite-backed vector + BM25 hybrid dev store."""
 
@@ -627,6 +639,7 @@ class LocalVectorBackend:
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA synchronous=FULL")
         self.con.execute("PRAGMA secure_delete=ON")
+        _chmod_private_sqlite(self.db_path)
         self.con.execute(
             """
             CREATE TABLE IF NOT EXISTS collections (
@@ -1075,14 +1088,27 @@ class PineconeBackend:
         if not ids:
             return []
         out: list[dict[str, Any]] = []
-        # Chunk GET /vectors/fetch to keep query strings well under 8 KiB proxy URI limits.
-        chunk_size = 20
-        for start in range(0, len(ids), chunk_size):
-            chunk = ids[start : start + chunk_size]
-            qs = urllib.parse.urlencode([("namespace", collection), *[("ids", i) for i in chunk]])
+        # Chunk GET /vectors/fetch by encoded query-string byte budget (<= 4096 bytes) for proxy safety.
+        max_qs_bytes = 4096
+        base_qs = urllib.parse.urlencode([("namespace", collection)])
+        chunk: list[str] = []
+        chunk_bytes = len(base_qs)
+        chunks: list[list[str]] = []
+        for pid in ids:
+            part_bytes = 1 + len(urllib.parse.urlencode([("ids", pid)]))
+            if chunk and chunk_bytes + part_bytes > max_qs_bytes:
+                chunks.append(chunk)
+                chunk = []
+                chunk_bytes = len(base_qs)
+            chunk.append(pid)
+            chunk_bytes += part_bytes
+        if chunk:
+            chunks.append(chunk)
+        for batch in chunks:
+            qs = urllib.parse.urlencode([("namespace", collection), *[("ids", i) for i in batch]])
             data = self._req("GET", f"/vectors/fetch?{qs}")
             vectors = data.get("vectors") or {}
-            for pid in chunk:
+            for pid in batch:
                 item = vectors.get(pid)
                 if not item:
                     continue
@@ -1570,7 +1596,7 @@ class VectorMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-vector", "version": "1.0.1"},
+                    "serverInfo": {"name": "tinyjump-vector", "version": "1.0.2"},
                 },
             }
 

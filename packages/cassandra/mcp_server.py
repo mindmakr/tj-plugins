@@ -111,6 +111,11 @@ def _redact_text(text: str, secrets: tuple[str, ...]) -> str:
     return out
 
 
+def is_duplicate_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "already exists" in msg or "duplicate" in msg or "document_already_exists" in msg
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuses all HTTP 3xx redirects so Astra tokens cannot leak or downgrade."""
 
@@ -185,6 +190,7 @@ def scan_cql(cql: str) -> tuple[str, list[str], int, bool]:
     tokens: list[str] = []
     placeholders = 0
     seen_semi = False
+    semi_pos: int | None = None
     has_multi = False
     seen_token_in_stmt = False
 
@@ -261,6 +267,8 @@ def scan_cql(cql: str) -> tuple[str, list[str], int, bool]:
                 has_multi = True
             elif not seen_token_in_stmt:
                 raise ValueError("empty CQL statement")
+            else:
+                semi_pos = i
             seen_semi = True
             i += 1
             continue
@@ -291,9 +299,7 @@ def scan_cql(cql: str) -> tuple[str, list[str], int, bool]:
 
     if not tokens:
         raise ValueError("empty CQL statement")
-    cleaned = cql.strip()
-    if cleaned.endswith(";") and not has_multi:
-        cleaned = cleaned[:-1].rstrip()
+    cleaned = cql[:semi_pos].strip() if (semi_pos is not None and not has_multi) else cql.strip()
     return cleaned, tokens, placeholders, has_multi
 
 
@@ -675,8 +681,7 @@ class AstraDataClient:
             )
         except RuntimeError as exc:
             # Astra returns a duplicate _id error when an existing doc fails the seq < incoming filter on upsert.
-            msg = str(exc).lower()
-            if "already exists" in msg or "duplicate" in msg:
+            if is_duplicate_error(exc):
                 return False
             raise
         status = resp.get("status") or {}
@@ -1077,7 +1082,7 @@ class CassandraMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-cassandra", "version": "1.0.1"},
+                    "serverInfo": {"name": "tinyjump-cassandra", "version": "1.0.2"},
                 },
             }
 
