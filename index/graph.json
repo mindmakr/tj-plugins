@@ -1,11 +1,11 @@
 {
   "name": "graph",
   "kind": "plugin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "trust": "official",
   "source": "https://github.com/mindmakr/tj-plugins",
   "entry": "packages/graph/plugin.tj",
-  "commit": "7735cc061f82f641330f75ef8ebe42b2e4e52b28",
+  "commit": "6bcbd7962c707fe2d1caff43d611bcbc9e80da70",
   "sha256": "14dc51c5363598894cbdc1e7939cd8c408f995d33e6716a41940dc58e30d19f0",
   "license": "MIT",
   "publisher": "mindmakr",
