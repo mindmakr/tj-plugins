@@ -89,10 +89,18 @@ class CypherGuardTests(unittest.TestCase):
             "CALL apoc.load.json('http://169.254.169.254/')",
             "DROP CONSTRAINT foo",
             "ALTER USER neo4j SET PASSWORD 'x'",
+            "CREATE USER mallory SET PASSWORD 'x'",
+            "CREATE OR REPLACE USER mallory SET PASSWORD 'x'",
+            "CREATE FULLTEXT INDEX idx FOR (n:User) ON EACH [n.name]",
+            "CREATE VECTOR INDEX vidx FOR (n:Doc) ON (n.emb)",
+            "CREATE DATABASE evil",
             "SHOW USERS",
         ):
             with self.assertRaises(ValueError, msg=admin_q):
                 mcp_server.validate_write_cypher(admin_q, {}, allow_write=True)
+        # Labels like :User and variables like (user:Person) remain valid in write mode!
+        mcp_server.validate_write_cypher("CREATE (user:User {id: $id})", {"id": "1"}, allow_write=True)
+        mcp_server.validate_write_cypher("CREATE (:User {id: $id})", {"id": "1"}, allow_write=True)
         mcp_server.validate_write_cypher(
             "LOAD CSV FROM 'file:///x.csv' AS r RETURN r", {}, allow_write=True, allow_admin=True
         )
@@ -162,6 +170,16 @@ class LocalGraphBackendTests(unittest.TestCase):
             self.assertEqual(sc["labels"], ["Product", "User"])
             self.assertEqual(sc["relationshipTypes"], ["BOUGHT", "FOLLOWS"])
 
+            # Regression: setting a property to None removes it on update in local mode.
+            rw.call_tool("upsertNode", {"label": "User", "keyField": "id", "keyValue": "u1", "props": {"name": None}})
+            nbrs_after = rw.call_tool("neighbors", {"label": "User", "keyField": "id", "keyValue": "u2", "direction": "in", "depth": 1})
+            self.assertNotIn("name", nbrs_after[0]["node"]["props"])
+
+            # Regression: self-path shortestPath returns length 0.
+            sp0 = rw.call_tool("shortestPath", {"fromLabel": "User", "fromKey": "id", "fromValue": "u1", "toLabel": "User", "toKey": "id", "toValue": "u1"})
+            self.assertTrue(sp0["found"])
+            self.assertEqual(sp0["length"], 0)
+
             with self.assertRaises(ValueError):
                 rw.call_tool("deleteNode", {"label": "User", "keyField": "id", "keyValue": "u2", "detach": False})
             res = rw.call_tool("deleteNode", {"label": "User", "keyField": "id", "keyValue": "u2", "detach": True})
@@ -202,20 +220,65 @@ class Neo4jHttpAndWebhookTests(unittest.TestCase):
         self.assertEqual(w["nodesCreated"], 1)
         self.assertEqual(opener.calls[1][2]["accessMode"], "Write")
 
-        # Regression: Cypher webhook sink executes a single atomic statement with SET n = $props.
+        # Regression: Cypher webhook sink executes a single atomic statement with SET n = $props and reports dup/stale/purged.
         writes: list[tuple[str, dict]] = []
 
         class RecordingBackend:
+            def __init__(self, next_rows=None):
+                self.next_rows = list(next_rows or [])
+
+            def write_rows(self, cypher, params):
+                writes.append((cypher, params))
+                return self.next_rows.pop(0) if self.next_rows else [{"shouldApply": True}]
+
             def write(self, cypher, params):
                 writes.append((cypher, params))
                 return {"ok": True}
 
-        wsink = webhook_sink.GraphWebhookSink(RecordingBackend(), purge_on_delete=True, clock=lambda: 1700000000)
-        wsink.ingest("cy-1", {"event": "changed", "object": "Product/p1", "seq": 1, "state": {"title": "Tea", "mixed": [1, "a"]}})
+        wsink = webhook_sink.GraphWebhookSink(
+            RecordingBackend([[{"shouldApply": True}], [], [{"shouldApply": False}], [{"shouldApply": True}], [{"shouldEmit": False}]]),
+            purge_on_delete=True,
+            clock=lambda: 1700000000,
+        )
+        r_ok = wsink.ingest("cy-1", {"event": "changed", "object": "Product/p1", "seq": 1, "state": {"title": "Tea", "mixed": [1, "a"]}})
+        self.assertFalse(r_ok["duplicate"])
         self.assertEqual(len(writes), 1)
         self.assertIn("MERGE (n:TjObject {id: $key})", writes[0][0])
         self.assertIn("SET n = $props, n:Product", writes[0][0])
         self.assertEqual(writes[0][1]["props"]["mixed"], '[1,"a"]')
+        self.assertTrue(wsink.ingest("cy-1", {"event": "changed", "object": "Product/p1", "seq": 2, "state": {"title": "Dup"}})["duplicate"])
+        self.assertTrue(wsink.ingest("cy-2", {"event": "changed", "object": "Product/p1", "seq": 0, "state": {"title": "Stale"}})["stale"])
+        r_del = wsink.ingest("cy-3", {"event": "changed", "object": "Product/p1", "seq": 3, "state": None})
+        self.assertTrue(r_del["deleted"])
+        self.assertIn("REMOVE n:Product", writes[3][0])
+        self.assertTrue(wsink.ingest("cy-4", {"event": "emit", "object": "Product/p1", "name": "late"})["purged"])
+
+        # Regression: Neo4jHttpBackend redacts Basic b64 and raw secrets BEFORE truncating at 400 chars.
+        import base64
+        import urllib.error
+
+        pw = "super-secret-neo4j-pw-123456"
+        b64 = base64.b64encode(f"neo4j:{pw}".encode("utf-8")).decode("ascii")
+        padded = ("x" * 395) + pw + " " + b64
+
+        class _ErrOpener:
+            def open(self, req, timeout=None):
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "err", {}, io.BytesIO(padded.encode("utf-8"))
+                )
+
+        err_http = mcp_server.Neo4jHttpBackend(
+            {"GRAPH_URL": "https://abc.databases.neo4j.io", "GRAPH_USER": "neo4j", "GRAPH_PASSWORD": pw},
+            opener=_ErrOpener(),
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            err_http.query("MATCH (n) RETURN n", {})
+        self.assertNotIn("super-secret", str(ctx.exception))
+        self.assertNotIn(b64[:10], str(ctx.exception))
+
+        # Regression: handle_message rejects non-dict arguments and redacts Basic b64.
+        bad_args = srv.handle_message({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "schema", "arguments": []}})
+        self.assertTrue(bad_args["result"]["isError"])
 
         # Regression: IPv6 listen address parses cleanly.
         self.assertEqual(webhook_sink.parse_listen_addr("[::1]:9598"), ("::1", 9598, True))
@@ -266,6 +329,18 @@ class Neo4jHttpAndWebhookTests(unittest.TestCase):
                 r2 = conn.getresponse()
                 self.assertEqual(r2.status, 401)
                 r2.read()
+                conn.request("POST", "/webhooks/tinyjump", body=body, headers={"X-TinyJump-Timestamp": str(now), "X-TinyJump-Signature": sig, "Transfer-Encoding": "chunked"})
+                r3 = conn.getresponse()
+                self.assertEqual(r3.status, 400)
+                r3.read()
+                conn.request("POST", "/webhooks/tinyjump", body=body, headers={"X-TinyJump-Timestamp": str(now), "X-TinyJump-Signature": sig, "Content-Length": str(webhook_sink.MAX_BODY_BYTES + 1)})
+                r4 = conn.getresponse()
+                self.assertEqual(r4.status, 413)
+                r4.read()
+                conn.request("GET", "/health")
+                r5 = conn.getresponse()
+                self.assertEqual(r5.status, 200)
+                r5.read()
                 conn.close()
             finally:
                 httpd.shutdown()

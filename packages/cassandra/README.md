@@ -12,7 +12,7 @@ It adds **0 bytes** to `tj-core`, WASM, Android, iOS, and the `tj` CLI binary.
 
 - `plugin.tj` — Typed tinyjump server plugin module (`query`, `queryObjects`, `exec`, `batch`, `keyspaces`, `tables`, `describeTable`, `astraFind`, `astraInsert`, `astraDelete`).
 - `mcp_server.py` — Stdio MCP server with strict CQL lexer, `PreparedStatement` `?` binding, `ALLOW FILTERING` guard, read-only & TLS fail-closed defaults, and pure-stdlib Astra Data API client (with `nextPageState` & `moreData` looping).
-- `webhook_sink.py` — HMAC-verifying HTTP sink for Native CQL (LWT dedup + monotone `seq` guard + `LOCAL_SERIAL` tombstone checks) and Astra Data API (atomic conditional `updateOne`), with `state: null` deletion and `PURGE_ON_DELETE=1` history purge.
+- `webhook_sink.py` — HMAC-verifying HTTP sink for Native CQL (LWT dedup + monotone `seq` guard + `LOCAL_SERIAL` tombstone checks + `LOCAL_QUORUM` purge deletes) and Astra Data API (atomic conditional `findOneAndReplace`), with `state: null` deletion, post-write tombstone re-check on `emit`, striped per-object locks, and `PURGE_ON_DELETE=1` history purge.
 - `test_cassandra_companion.py` — Zero-dependency unit and regression tests.
 
 ## Install

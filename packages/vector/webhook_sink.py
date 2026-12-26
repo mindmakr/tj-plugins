@@ -20,6 +20,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import sqlite3
 import sys
@@ -39,6 +40,15 @@ HANDLER_TIMEOUT_SECS = 30
 HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 DIGITS_RE = re.compile(r"^[0-9]+\Z")
 DEFAULT_TEXT_FIELDS = ("title", "body", "text", "summary", "description", "content")
+RESERVED_TJ_META_KEYS = frozenset({"object_key", "class_name", "object_id", "seq"})
+MAX_SQLITE_INT = 2**63 - 1
+
+
+def _validate_delivery_id(raw: str | None) -> str:
+    did = (raw or "").strip() or f"auto_{uuid.uuid4().hex}"
+    if len(did) > 256 or any(ord(ch) < 32 or ord(ch) == 127 for ch in did):
+        raise ValueError("invalid X-TinyJump-Delivery header")
+    return did
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -185,11 +195,49 @@ class VectorWebhookSink:
             )
             """
         )
+        self.con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tj_meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            )
+            """
+        )
+        row = self.con.execute("SELECT value FROM tj_meta WHERE key = 'tombstone_hmac_key'").fetchone()
+        if row is None:
+            key_hex = secrets.token_hex(32)
+            self.con.execute(
+                "INSERT INTO tj_meta (key, value) VALUES ('tombstone_hmac_key', ?)",
+                (key_hex,),
+            )
+        else:
+            key_hex = str(row[0])
+        self._tomb_key = bytes.fromhex(key_hex)
         self.con.commit()
+
+    def _hash_key(self, object_key: str) -> str:
+        digest = hmac.new(self._tomb_key, object_key.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"hmac:{digest}"
 
     def close(self) -> None:
         with self.lock:
             self.con.close()
+
+    def _lookup_obj_row(self, object_key: str) -> tuple[int, bool] | None:
+        row = self.con.execute(
+            "SELECT seq, deleted FROM tj_objects WHERE object_key = ?",
+            (object_key,),
+        ).fetchone()
+        if row is not None:
+            return int(row[0]), bool(row[1])
+        if self.purge_on_delete:
+            hrow = self.con.execute(
+                "SELECT seq, deleted FROM tj_objects WHERE object_key = ?",
+                (self._hash_key(object_key),),
+            ).fetchone()
+            if hrow is not None:
+                return int(hrow[0]), bool(hrow[1])
+        return None
 
     def ingest(self, delivery_id: str | None, payload: Mapping[str, Any]) -> dict[str, Any]:
         from mcp_server import MAX_TEXT_LEN, validate_metadata, validate_point_id, validate_vector
@@ -200,7 +248,57 @@ class VectorWebhookSink:
         object_key = validate_point_id(payload.get("object", ""))
         class_name, object_id = split_object_key(object_key)
         received_at = int(self.clock())
-        did = (delivery_id or "").strip() or f"auto_{uuid.uuid4().hex}"
+        did = _validate_delivery_id(delivery_id)
+
+        # Pre-validate changed payload and run any embedding HTTP call OUTSIDE the SQLite write lock.
+        seq: int | None = None
+        deleted = False
+        text = ""
+        vec: list[float] | None = None
+        meta: dict[str, Any] = {}
+        if event_type == "changed":
+            raw_seq = payload.get("seq")
+            if not isinstance(raw_seq, int) or isinstance(raw_seq, bool):
+                raise ValueError("changed webhook payload requires integer 'seq'")
+            if not (0 <= raw_seq <= MAX_SQLITE_INT):
+                raise ValueError("changed webhook 'seq' must be in range 0..=2^63-1")
+            seq = raw_seq
+            state = payload.get("state")
+            deleted = state is None
+            if not deleted:
+                if not isinstance(state, Mapping):
+                    raise ValueError("changed webhook 'state' must be an object or null")
+                text = extract_text(state, self.text_fields)
+                if len(text) > MAX_TEXT_LEN:
+                    text = text[:MAX_TEXT_LEN]
+                if self.vector_field and self.vector_field in state and state[self.vector_field] is not None:
+                    vec = validate_vector(state[self.vector_field])
+                elif self.embedder is not None and text:
+                    # Pre-check dedup/seq under lock so duplicate/stale deliveries never burn embedding calls.
+                    with self.lock:
+                        dup_row = self.con.execute(
+                            "SELECT 1 FROM tj_deliveries WHERE delivery_id = ?",
+                            (did,),
+                        ).fetchone()
+                        if dup_row is not None:
+                            return {"ok": True, "duplicate": True, "deliveryId": did}
+                        pre_info = self._lookup_obj_row(object_key)
+                        if pre_info is not None and pre_info[0] >= seq:
+                            return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
+                    vec = self.embedder.embed([text])[0]
+                meta = {}
+                for f in self.metadata_fields:
+                    if f in RESERVED_TJ_META_KEYS or f.startswith("_tj"):
+                        continue
+                    if f in state:
+                        val = state[f]
+                        if val is None or isinstance(val, (str, int, float, bool)):
+                            meta[f] = val
+                meta["object_key"] = object_key
+                meta["class_name"] = class_name
+                meta["object_id"] = object_id
+                meta["seq"] = seq
+                meta = validate_metadata(meta)
 
         with self.lock:
             try:
@@ -213,12 +311,9 @@ class VectorWebhookSink:
                     self.con.commit()
                     return {"ok": True, "duplicate": True, "deliveryId": did}
 
-                obj_row = self.con.execute(
-                    "SELECT seq, deleted FROM tj_objects WHERE object_key = ?",
-                    (object_key,),
-                ).fetchone()
-                stored_seq = int(obj_row[0]) if obj_row is not None else None
-                is_deleted = bool(obj_row[1]) if obj_row is not None else False
+                obj_info = self._lookup_obj_row(object_key)
+                stored_seq = obj_info[0] if obj_info is not None else None
+                is_deleted = obj_info[1] if obj_info is not None else False
 
                 if event_type == "emit":
                     if self.purge_on_delete and is_deleted:
@@ -231,10 +326,7 @@ class VectorWebhookSink:
                     self.con.commit()
                     return {"ok": True, "duplicate": False, "ignored": True, "deliveryId": did}
 
-                seq = payload.get("seq")
-                if not isinstance(seq, int) or isinstance(seq, bool):
-                    raise ValueError("changed webhook payload requires integer 'seq'")
-
+                assert seq is not None
                 if stored_seq is not None and stored_seq >= seq:
                     if self.purge_on_delete and is_deleted:
                         self.con.execute(
@@ -244,39 +336,28 @@ class VectorWebhookSink:
                     self.con.commit()
                     return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
 
-                state = payload.get("state")
-                deleted = state is None
-
-                # Perform external backend mutation BEFORE committing the ledger row so transient
-                # failures roll back and retry cleanly via tinyjump's outgoing webhook outbox.
                 if deleted:
                     self.backend.delete_by_ids(self.collection, [object_key])
                     if self.purge_on_delete:
                         self.con.execute("DELETE FROM tj_deliveries WHERE object_key = ? AND delivery_id != ?", (object_key, did))
                         self.con.execute("UPDATE tj_deliveries SET object_key = NULL WHERE delivery_id = ?", (did,))
+                        # Replace plaintext object_key tombstone with keyed HMAC-SHA256 so no identifier remains.
+                        self.con.execute("DELETE FROM tj_objects WHERE object_key = ?", (object_key,))
+                        tomb_key = self._hash_key(object_key)
+                    else:
+                        tomb_key = object_key
                     self.con.execute(
                         "INSERT INTO tj_objects (object_key, seq, deleted, updated_at) VALUES (?, ?, 1, ?) "
                         "ON CONFLICT(object_key) DO UPDATE SET seq = excluded.seq, deleted = 1, updated_at = excluded.updated_at",
-                        (object_key, seq, received_at),
+                        (tomb_key, seq, received_at),
                     )
                     self.con.commit()
                     return {"ok": True, "duplicate": False, "deleted": True, "deliveryId": did}
 
-                if not isinstance(state, Mapping):
-                    raise ValueError("changed webhook 'state' must be an object or null")
-
-                text = extract_text(state, self.text_fields)
-                if len(text) > MAX_TEXT_LEN:
-                    text = text[:MAX_TEXT_LEN]
-                vec: list[float] | None = None
-                if self.vector_field and self.vector_field in state and state[self.vector_field] is not None:
-                    vec = validate_vector(state[self.vector_field])
-                elif self.embedder is not None and text:
-                    vec = self.embedder.embed([text])[0]
-
                 if vec is None:
-                    # Remove any stale vector before advancing seq when text/vector is cleared.
                     self.backend.delete_by_ids(self.collection, [object_key])
+                    if self.purge_on_delete:
+                        self.con.execute("DELETE FROM tj_objects WHERE object_key = ?", (self._hash_key(object_key),))
                     self.con.execute(
                         "INSERT INTO tj_objects (object_key, seq, deleted, updated_at) VALUES (?, ?, 0, ?) "
                         "ON CONFLICT(object_key) DO UPDATE SET seq = excluded.seq, deleted = 0, updated_at = excluded.updated_at",
@@ -285,23 +366,12 @@ class VectorWebhookSink:
                     self.con.commit()
                     return {"ok": True, "duplicate": False, "skipped": True, "deliveryId": did}
 
-                meta: dict[str, Any] = {
-                    "object_key": object_key,
-                    "class_name": class_name,
-                    "object_id": object_id,
-                    "seq": seq,
-                }
-                for f in self.metadata_fields:
-                    if f in state:
-                        val = state[f]
-                        if val is None or isinstance(val, (str, int, float, bool)):
-                            meta[f] = val
-                meta = validate_metadata(meta)
-
                 self.backend.upsert(
                     self.collection,
                     [{"id": object_key, "vector": vec, "text": text, "metadata": meta}],
                 )
+                if self.purge_on_delete:
+                    self.con.execute("DELETE FROM tj_objects WHERE object_key = ?", (self._hash_key(object_key),))
                 self.con.execute(
                     "INSERT INTO tj_objects (object_key, seq, deleted, updated_at) VALUES (?, ?, 0, ?) "
                     "ON CONFLICT(object_key) DO UPDATE SET seq = excluded.seq, deleted = 0, updated_at = excluded.updated_at",
@@ -361,8 +431,12 @@ def make_handler(sink: VectorWebhookSink, secret: bytes, max_age_secs: int) -> t
                 ):
                     self._send(401, {"error": "missing or invalid webhook authentication headers"})
                     return
-                length_raw = (self.headers.get("Content-Length") or "").strip()
-                if not DIGITS_RE.match(length_raw):
+                cl_headers = self.headers.get_all("Content-Length") or []
+                if len(cl_headers) != 1:
+                    self._send(400, {"error": "missing or duplicate Content-Length"})
+                    return
+                length_raw = cl_headers[0].strip()
+                if not DIGITS_RE.match(length_raw) or len(length_raw) > 10:
                     self._send(400, {"error": "missing or invalid Content-Length"})
                     return
                 length = int(length_raw)
@@ -387,7 +461,7 @@ def make_handler(sink: VectorWebhookSink, secret: bytes, max_age_secs: int) -> t
                     self._send(400, {"error": str(exc)})
                     return
                 except Exception as exc:  # noqa: BLE001
-                    sys.stderr.write(f"[tj-vector-sink] ingest error: {exc}\n")
+                    sys.stderr.write(f"[tj-vector-sink] ingest error: {type(exc).__name__}\n")
                     self._send(500, {"error": "internal vector sink error"})
                     return
                 self._send(200, result)
@@ -395,7 +469,8 @@ def make_handler(sink: VectorWebhookSink, secret: bytes, max_age_secs: int) -> t
                 slots.release()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            sys.stderr.write(f"[tj-vector-sink] {format % args}\n")
+            path_only = self.path.split("?", 1)[0]
+            sys.stderr.write(f"[tj-vector-sink] {self.command} {path_only}\n")
 
     return Handler
 
@@ -444,6 +519,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        httpd.server_close()
         sink.close()
         close = getattr(backend, "close", None)
         if callable(close):

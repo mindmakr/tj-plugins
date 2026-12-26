@@ -250,6 +250,82 @@ class RemoteBackendAndEmbedTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bad_emb.embed(["a", "b"])
 
+        # Regression: dotted filter matches nested metadata locally.
+        self.assertTrue(
+            mcp_server.match_filter(
+                {"user": {"role": "admin"}},
+                mcp_server.validate_filter({"user.role": "admin"}),
+            )
+        )
+        # Regression: reserved _tj* metadata keys rejected.
+        with self.assertRaises(ValueError):
+            mcp_server.validate_metadata({"_tj_id": "spoof"})
+
+        # Regression: _http_json redacts secrets BEFORE truncating at 400 chars.
+        import urllib.error
+
+        secret = "sk-super-secret-token-1234567890"
+        padded = ("x" * 395) + secret + "tail"
+
+        class _ErrOpener:
+            def open(self, req, timeout=None):
+                raise urllib.error.HTTPError(
+                    req.full_url, 500, "err", {}, io.BytesIO(padded.encode("utf-8"))
+                )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            mcp_server._http_json(_ErrOpener(), "GET", "https://q.example.com/x", redact_secrets=(secret,))
+        self.assertNotIn("sk-super", str(ctx.exception))
+
+        # Regression: _http_json enforces MAX_RESPONSE_BYTES.
+        class _HugeOpener:
+            def open(self, req, timeout=None):
+                return FakeResponse(b"a" * 2048)
+
+        with self.assertRaises(ValueError):
+            mcp_server._http_json(_HugeOpener(), "GET", "https://q.example.com/x", max_bytes=1024)
+
+        # Regression: minScore=-2.5 works on unbounded dot products (-1 sentinel disables).
+        self.assertIsNone(mcp_server.validate_min_score(-1))
+        self.assertEqual(mcp_server.validate_min_score(-2.5), -2.5)
+
+        # Regression: duplicate/stale deliveries do NOT call embedder.embed.
+        with tempfile.TemporaryDirectory() as tmp3:
+            b3 = mcp_server.LocalVectorBackend(tmp3)
+            b3.create_collection("tj_objects", 2, "cosine")
+            embed_calls: list[list[str]] = []
+
+            class _CountingEmbedder:
+                def embed(self, texts):
+                    embed_calls.append(list(texts))
+                    return [[1.0, 0.0] for _ in texts]
+
+            s3 = webhook_sink.VectorWebhookSink(b3, state_db_path=Path(tmp3) / "st.db", embedder=_CountingEmbedder())
+            try:
+                s3.ingest("e1", {"event": "changed", "object": "Doc/1", "seq": 2, "state": {"title": "Hi"}})
+                s3.ingest("e1", {"event": "changed", "object": "Doc/1", "seq": 2, "state": {"title": "Hi"}})
+                s3.ingest("e2", {"event": "changed", "object": "Doc/1", "seq": 1, "state": {"title": "Old"}})
+                self.assertEqual(len(embed_calls), 1)
+            finally:
+                s3.close()
+                b3.close()
+
+        # Regression: upsertText and searchText end-to-end with pre-RRF minScore.
+        with tempfile.TemporaryDirectory() as tmp2:
+            lbe = mcp_server.LocalVectorBackend(tmp2)
+            try:
+                fake_emb = mcp_server.EmbeddingClient(
+                    {"VECTOR_EMBED_URL": "http://127.0.0.1:11434/v1/embeddings", "VECTOR_EMBED_MODEL": "m"},
+                    opener=FakeOpener(lambda m, u, b: {"data": [{"index": i, "embedding": [1.0, 0.0]} for i in range(len(b["input"]))]}),
+                )
+                tsrv = mcp_server.VectorMcpServer({"VECTOR_ALLOW_WRITE": "1"}, backend=lbe, embedder=fake_emb)
+                tsrv.call_tool("createCollection", {"name": "docs", "dimensions": 2})
+                tsrv.call_tool("upsertText", {"collection": "docs", "docs": [{"id": "d1", "text": "hello world", "metadata": {"tenant": "a"}}]})
+                found = tsrv.call_tool("searchText", {"collection": "docs", "query": "hello", "filter": {"tenant": "a"}, "hybrid": True, "minScore": 0.5})
+                self.assertEqual([f["id"] for f in found], ["d1"])
+            finally:
+                lbe.close()
+
     def test_mcp_jsonrpc_protocol(self):
         srv = mcp_server.VectorMcpServer({"VECTOR_ALLOW_WRITE": "0"})
         init = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
@@ -316,6 +392,14 @@ class VectorWebhookSinkTests(unittest.TestCase):
                 self.assertTrue(sink.ingest("d-late-seq", {"event": "changed", "object": "Article/a1", "seq": 2, "state": {"title": "Ghost", "embedding": [1.0, 0.0]}})["stale"])
                 left2 = sink.con.execute("SELECT COUNT(*) FROM tj_deliveries WHERE object_key = 'Article/a1'").fetchone()[0]
                 self.assertEqual(left2, 0)
+                # Regression: tj_objects tombstone stores SHA-256 hash instead of plaintext object_key.
+                plain_tomb = sink.con.execute("SELECT COUNT(*) FROM tj_objects WHERE object_key = 'Article/a1'").fetchone()[0]
+                self.assertEqual(plain_tomb, 0)
+                # Regression: negative / >64-bit seq rejected as ValueError.
+                with self.assertRaises(ValueError):
+                    sink.ingest("d-neg-seq", {"event": "changed", "object": "Article/a5", "seq": -1, "state": {}})
+                with self.assertRaises(ValueError):
+                    sink.ingest("d-big-seq", {"event": "changed", "object": "Article/a5", "seq": 2**63, "state": {}})
 
                 # Regression: failed delivery rolls back tj_deliveries so retry is NOT dropped.
                 with self.assertRaises(ValueError):
@@ -350,6 +434,17 @@ class VectorWebhookSinkTests(unittest.TestCase):
                     resp3 = conn.getresponse()
                     self.assertEqual(resp3.status, 401)
                     resp3.read()
+
+                    # Regression: Transfer-Encoding rejected (400) and oversize body rejected (413).
+                    conn.request("POST", "/webhooks/tinyjump", body=b"{}", headers={"X-TinyJump-Timestamp": str(now), "X-TinyJump-Signature": sig, "Transfer-Encoding": "chunked"})
+                    resp4 = conn.getresponse()
+                    self.assertEqual(resp4.status, 400)
+                    resp4.read()
+
+                    conn.request("POST", "/webhooks/tinyjump", body=b"{}", headers={"X-TinyJump-Timestamp": str(now), "X-TinyJump-Signature": sig, "Content-Length": str(webhook_sink.MAX_BODY_BYTES + 1)})
+                    resp5 = conn.getresponse()
+                    self.assertEqual(resp5.status, 413)
+                    resp5.read()
                     conn.close()
                 finally:
                     httpd.shutdown()

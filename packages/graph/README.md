@@ -107,7 +107,8 @@ Webhook sink environment variables:
 - `GRAPH_WEBHOOK_LISTEN` (default `127.0.0.1:9598`, supports IPv6 `[::1]:9598`)
 - `WEBHOOK_MAX_AGE_SECS` (default `300`, max `3600`)
 - Backend vars: `GRAPH_BACKEND`, `GRAPH_URL`, `GRAPH_DATABASE`, `GRAPH_USER`, `GRAPH_PASSWORD`, `GRAPH_BEARER_TOKEN`, or `GRAPH_LOCAL_FILE`
-- `PURGE_ON_DELETE=1` to detach all relationships, replace the object node with a minimal `{id, seq, deleted: true}` tombstone (dropping late `emit`s and stale `changed` resurrections), and delete `:TjEvent` history for erased objects. In local mode, mirrored objects use label `"TjObject"` with key field `"id"`.
+- `PURGE_ON_DELETE=1` to detach all relationships, replace the object node with a minimal `{id, seq, deleted: true}` tombstone (stripping the secondary `:<Class>` label, dropping late `emit`s and stale `changed` resurrections), and delete `:TjEvent` history for erased objects. In local mode, mirrored objects use label `"TjObject"` with key field `"id"`.
+- For concurrent multi-replica Cypher deployments, create uniqueness constraints on `:TjDelivery(id)` and `:TjObject(id)` (or run once with `GRAPH_ALLOW_ADMIN=1` so `ensure_constraints()` creates them automatically).
 
 ## Privacy & testing
 

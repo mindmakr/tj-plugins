@@ -187,8 +187,9 @@ class CqlGuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp_server.validate_write_cql("DROP TABLE t", [], allow_write=True, allow_ddl=False)
         mcp_server.validate_write_cql("DROP TABLE t", [], allow_write=True, allow_ddl=True)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as batch_err:
             mcp_server.validate_write_cql("BEGIN BATCH INSERT INTO t (id) VALUES (1) APPLY BATCH", [], allow_write=True)
+        self.assertIn("batch()", str(batch_err.exception))
 
     def test_tls_and_endpoint_checks(self):
         opts_local = mcp_server.build_tls_options({}, ["127.0.0.1"])
@@ -201,6 +202,8 @@ class CqlGuardTests(unittest.TestCase):
             mcp_server.validate_endpoint_url("http://127.0.0.1.evil.com", "ASTRA_DB_API_ENDPOINT")
         with self.assertRaises(ValueError):
             mcp_server.validate_endpoint_url("http://astra.example.com", "ASTRA_DB_API_ENDPOINT")
+        with self.assertRaises(ValueError):
+            mcp_server.validate_endpoint_url("https://@astra.example.com", "ASTRA_DB_API_ENDPOINT")
         with self.assertRaises(RuntimeError):
             mcp_server._NoRedirectHandler().redirect_request(None, None, 307, "Redirect", {}, "https://evil.example/")
 
@@ -303,6 +306,58 @@ class CassandraMcpAndAstraTests(unittest.TestCase):
         # Regression: IPv6 listen address parses cleanly.
         self.assertEqual(webhook_sink.parse_listen_addr("[::1]:9597"), ("::1", 9597, True))
 
+        # Regression: AstraDataClient._post redacts token BEFORE slicing at 400 chars.
+        import urllib.error
+
+        tok = "AstraCS:super-secret-token-999999"
+        padded = ("x" * 395) + tok + "tail"
+
+        class _ErrOpener:
+            def open(self, req, timeout=None):
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "err", {}, io.BytesIO(padded.encode("utf-8"))
+                )
+
+        err_astra = mcp_server.AstraDataClient(
+            {"ASTRA_DB_API_ENDPOINT": "https://db.apps.astra.datastax.com", "ASTRA_DB_APPLICATION_TOKEN": tok},
+            opener=_ErrOpener(),
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            err_astra.find("kb", {}, 1, [])
+        self.assertNotIn("AstraCS:", str(ctx.exception))
+
+        # Regression: handle_message redacts stripped token even when env has whitespace padding.
+        class _LeakSession:
+            def execute(self, *args, **kwargs):
+                raise RuntimeError(f"boom {tok}")
+
+        leak_srv = mcp_server.CassandraMcpServer(
+            {"ASTRA_DB_APPLICATION_TOKEN": f"  {tok}  "},
+            session=_LeakSession(),
+        )
+        resp_err = leak_srv.handle_message(
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "keyspaces", "arguments": {}}}
+        )
+        self.assertTrue(resp_err["result"]["isError"])
+        self.assertNotIn("AstraCS:", resp_err["result"]["content"][0]["text"])
+
+        # Regression: AstraDataClient.find follows nextPageState up to limit.
+        find_pages = [
+            {"data": {"documents": [{"_id": "1", "v": 1}], "nextPageState": "p2"}},
+            {"data": {"documents": [{"_id": "2", "v": 2}]}},
+        ]
+        fp_opener = FakeOpener(lambda url, body: find_pages.pop(0))
+        fp_astra = mcp_server.AstraDataClient(
+            {"ASTRA_DB_API_ENDPOINT": "https://db.apps.astra.datastax.com", "ASTRA_DB_APPLICATION_TOKEN": "tok"},
+            opener=fp_opener,
+        )
+        self.assertEqual([d["id"] for d in fp_astra.find("kb", {}, 5, [])], ["1", "2"])
+
+        # Regression: describeTable returns column metadata.
+        desc = srv.call_tool("describeTable", {"table": "orders"})
+        self.assertEqual(desc["name"], "orders")
+        self.assertEqual(desc["columns"][0]["kind"], "partition_key")
+
         init = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "tinyjump-cassandra")
 
@@ -351,7 +406,7 @@ class CassandraWebhookSinkTests(unittest.TestCase):
 
             def replace_one_if_newer(self, coll, doc_id, seq, replacement):
                 cur = store.get(doc_id)
-                if cur is not None and cur["seq"] >= seq:
+                if cur is not None and (cur["seq"] is None or cur["seq"] >= seq):
                     return False
                 store[doc_id] = dict(replacement)
                 return True
@@ -377,6 +432,11 @@ class CassandraWebhookSinkTests(unittest.TestCase):
         self.assertIn("a1", deliveries_store)
         self.assertTrue(asink.ingest("a4", {"event": "emit", "object": "Order/1", "name": "late"})["purged"])
 
+        # Regression: null seq on existing object raises RuntimeError (retryable), never silently drops as stale.
+        store["Order/null"] = {"_id": "Order/null", "seq": None, "deleted": False}
+        with self.assertRaises(RuntimeError):
+            asink.ingest("a-null-seq", {"event": "changed", "object": "Order/null", "seq": 1, "state": {"ok": True}})
+
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), webhook_sink.make_handler(sink, secret, 300))
         port = httpd.server_address[1]
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -394,6 +454,14 @@ class CassandraWebhookSinkTests(unittest.TestCase):
             resp2 = conn.getresponse()
             self.assertEqual(resp2.status, 401)
             resp2.read()
+            conn.request("POST", "/webhooks/tinyjump", body=body, headers={"X-TinyJump-Timestamp": str(now), "X-TinyJump-Signature": sig, "Transfer-Encoding": "chunked"})
+            resp3 = conn.getresponse()
+            self.assertEqual(resp3.status, 400)
+            resp3.read()
+            conn.request("POST", "/webhooks/tinyjump", body=body, headers={"X-TinyJump-Timestamp": str(now), "X-TinyJump-Signature": sig, "Content-Length": str(webhook_sink.MAX_BODY_BYTES + 1)})
+            resp4 = conn.getresponse()
+            self.assertEqual(resp4.status, 413)
+            resp4.read()
             conn.close()
         finally:
             httpd.shutdown()

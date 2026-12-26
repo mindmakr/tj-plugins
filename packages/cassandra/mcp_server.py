@@ -93,6 +93,7 @@ MAX_BATCH_SIZE = 50
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_ASTRA_LIMIT = 1000
 MAX_VECTOR_DIMS = 8192
+MAX_JSON_BYTES = 64 * 1024
 MAX_PREPARED_CACHE = 128
 MAX_DELETE_PAGES = 500
 MAX_FIND_PAGES = 100
@@ -100,6 +101,14 @@ MAX_FIND_PAGES = 100
 
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"invalid JSON constant: {token}")
+
+
+def _redact_text(text: str, secrets: tuple[str, ...]) -> str:
+    out = text
+    for secret in secrets:
+        if secret:
+            out = out.replace(secret, "[REDACTED]")
+    return out
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -339,10 +348,10 @@ def validate_write_cql(
     elif tokens[0] in DDL_TOKENS:
         if not allow_ddl:
             raise ValueError("DDL/admin statements are blocked by default; set CASSANDRA_ALLOW_DDL=1 to allow")
-    elif tokens[0] not in DML_STARTERS and tokens[0] != "BATCH":
-        raise ValueError(f"unsupported write statement starter: {tokens[0]!r}")
-    if tokens[0] == "BATCH":
+    elif tokens[0] in ("BEGIN", "BATCH"):
         raise ValueError("use the batch() tool instead of raw BEGIN BATCH statements")
+    elif tokens[0] not in DML_STARTERS:
+        raise ValueError(f"unsupported write statement starter: {tokens[0]!r}")
     bound = list(params) if isinstance(params, list) else ([] if params is None else None)
     if bound is None:
         raise ValueError("params must be an array")
@@ -366,7 +375,7 @@ def validate_endpoint_url(url: str, label: str, *, allow_insecure: bool = False)
         raise ValueError(f"{label} must start with https:// (or http:// for loopback)")
     if not parsed.hostname:
         raise ValueError(f"{label} must include a hostname")
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         raise ValueError(f"{label} must not embed credentials in URL")
     if parsed.scheme == "http" and not is_loopback_host(parsed.hostname) and not allow_insecure:
         raise ValueError(f"non-loopback {label} requires https:// (or set CASSANDRA_ALLOW_INSECURE=1)")
@@ -425,6 +434,8 @@ def validate_astra_filter(flt: Any, *, require_non_empty: bool = False) -> dict[
     if not isinstance(flt, dict):
         raise ValueError("filter must be a JSON object")
     _check_json_depth(flt, 0)
+    if len(json.dumps(flt, separators=(",", ":"), allow_nan=False).encode("utf-8")) > MAX_JSON_BYTES:
+        raise ValueError(f"filter exceeds max size ({MAX_JSON_BYTES} bytes)")
     if require_non_empty:
         _check_no_broad_delete_ops(flt)
         if not _has_concrete_equality(flt):
@@ -555,7 +566,7 @@ class AstraDataClient:
     def _post(self, collection: str, body: Mapping[str, Any]) -> dict[str, Any]:
         validate_ident(collection, "collection")
         url = f"{self.endpoint}/api/json/v1/{urllib.parse.quote(self.keyspace, safe='')}/{urllib.parse.quote(collection, safe='')}"
-        data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        data = json.dumps(body, separators=(",", ":"), allow_nan=False).encode("utf-8")
         req = urllib.request.Request(
             url,
             data=data,
@@ -570,11 +581,12 @@ class AstraDataClient:
             with self._opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
-                    raise ValueError(f"Astra response exceeds max size ({MAX_RESPONSE_BYTES} bytes)")
+                    raise RuntimeError(f"Astra response exceeds max size ({MAX_RESPONSE_BYTES} bytes)")
                 parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant) if raw else {}
         except urllib.error.HTTPError as exc:
             try:
-                detail = exc.read(1024).decode("utf-8", errors="replace")[:400].replace(self.token, "[REDACTED]")
+                # Redact across the full bounded buffer BEFORE slicing to avoid prefix leaks.
+                detail = _redact_text(exc.read(4096).decode("utf-8", errors="replace"), (self.token,))[:400]
             finally:
                 try:
                     exc.close()
@@ -582,10 +594,10 @@ class AstraDataClient:
                     pass
             raise RuntimeError(f"Astra Data API failed (HTTP {exc.code}): {detail}") from None
         except urllib.error.URLError as exc:
-            msg = str(exc.reason).replace(self.token, "[REDACTED]")
+            msg = _redact_text(str(exc.reason), (self.token,))[:400]
             raise RuntimeError(f"Astra Data API network error: {msg}") from None
         if isinstance(parsed, dict) and parsed.get("errors"):
-            err_text = json.dumps(parsed["errors"])[:400].replace(self.token, "[REDACTED]")
+            err_text = _redact_text(json.dumps(parsed["errors"]), (self.token,))[:400]
             raise RuntimeError(f"Astra Data API error: {err_text}")
         return parsed if isinstance(parsed, dict) else {}
 
@@ -643,6 +655,9 @@ class AstraDataClient:
         replacement: Mapping[str, Any],
     ) -> bool:
         """Atomically upserts/replaces `doc_id` only if absent or stored `seq < seq`."""
+        _check_json_depth(replacement, 0)
+        if len(json.dumps(replacement, separators=(",", ":"), allow_nan=False).encode("utf-8")) > MAX_JSON_BYTES:
+            raise ValueError(f"document exceeds max size ({MAX_JSON_BYTES} bytes)")
         flt = {
             "_id": doc_id,
             "$or": [{"seq": {"$lt": seq}}, {"seq": {"$exists": False}}],
@@ -678,6 +693,8 @@ class AstraDataClient:
             if not isinstance(doc, dict):
                 raise ValueError("each document must be an object")
             _check_json_depth(doc, 0)
+            if len(json.dumps(doc, separators=(",", ":"), allow_nan=False).encode("utf-8")) > MAX_JSON_BYTES:
+                raise ValueError(f"document exceeds max size ({MAX_JSON_BYTES} bytes)")
         resp = self._post(collection, {"insertMany": {"documents": documents}})
         inserted = ((resp.get("status") or {}).get("insertedIds")) or []
         return {"ok": True, "applied": True, "affected": len(inserted)}
@@ -886,9 +903,9 @@ class CassandraMcpServer:
                 break
             if isinstance(row, Mapping):
                 if not cols:
-                    cols = _dedup_col_names(list(row.keys()))
-                keys = list(row.keys())
-                rows.append([json_safe(row.get(k)) for k in keys])
+                    raw_cols = list(row.keys())
+                    cols = _dedup_col_names(raw_cols)
+                rows.append([json_safe(row.get(k)) for k in raw_cols])
             elif hasattr(row, "_fields"):
                 if not cols:
                     cols = _dedup_col_names(list(row._fields))
@@ -986,7 +1003,10 @@ class CassandraMcpServer:
             return sorted(str(r[0]) for r in rows if r and str(r[0]) not in system_ks)
 
         if name == "tables":
-            ks = (args.get("keyspace") or self.default_keyspace).strip()
+            raw_ks = args.get("keyspace")
+            if raw_ks is not None and not isinstance(raw_ks, str):
+                raise ValueError("keyspace must be a string")
+            ks = (raw_ks or self.default_keyspace).strip()
             validate_ident(ks, "keyspace")
             res = self._execute_cql(
                 "SELECT table_name, column_name, type, kind FROM system_schema.columns WHERE keyspace_name = ?",
@@ -1001,7 +1021,10 @@ class CassandraMcpServer:
             return [{"keyspace": ks, "name": t, "columns": cols} for t, cols in sorted(grouped.items())]
 
         if name == "describeTable":
-            ks = (args.get("keyspace") or self.default_keyspace).strip()
+            raw_ks = args.get("keyspace")
+            if raw_ks is not None and not isinstance(raw_ks, str):
+                raise ValueError("keyspace must be a string")
+            ks = (raw_ks or self.default_keyspace).strip()
             validate_ident(ks, "keyspace")
             table = validate_ident(args.get("table"), "table")
             res = self._execute_cql(
@@ -1054,7 +1077,7 @@ class CassandraMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-cassandra", "version": "1.0.0"},
+                    "serverInfo": {"name": "tinyjump-cassandra", "version": "1.0.1"},
                 },
             }
 
@@ -1070,13 +1093,13 @@ class CassandraMcpServer:
             try:
                 value = self.call_tool(tool_name, tool_args)
             except Exception as exc:  # noqa: BLE001
-                err_msg = str(exc)
-                for secret in (
-                    self.env.get("CASSANDRA_PASSWORD", ""),
-                    self.env.get("ASTRA_DB_APPLICATION_TOKEN", ""),
-                ):
-                    if secret:
-                        err_msg = err_msg.replace(secret, "[REDACTED]")
+                secrets = tuple(
+                    s
+                    for k in ("CASSANDRA_PASSWORD", "ASTRA_DB_APPLICATION_TOKEN")
+                    for s in (self.env.get(k, ""), self.env.get(k, "").strip())
+                    if s
+                )
+                err_msg = _redact_text(str(exc), secrets)[:400]
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,

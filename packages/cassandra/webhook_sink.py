@@ -151,6 +151,17 @@ def _was_applied(result: Any) -> bool:
     return False
 
 
+class _StripedLocks:
+    """Fixed-size lock striping by object_key to avoid global head-of-line blocking."""
+
+    def __init__(self, count: int = 64) -> None:
+        self._locks = [threading.Lock() for _ in range(count)]
+
+    def for_key(self, key: str) -> threading.Lock:
+        idx = int.from_bytes(hashlib.blake2b(key.encode("utf-8"), digest_size=2).digest(), "big") % len(self._locks)
+        return self._locks[idx]
+
+
 class CassandraWebhookSink:
     """Thread-safe native CQL webhook sink using PreparedStatement + LWT monotone `seq` guards.
 
@@ -163,37 +174,50 @@ class CassandraWebhookSink:
         session: Any,
         *,
         purge_on_delete: bool = False,
+        timeout_secs: float = 15.0,
         clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
         self.session = session
         self.purge_on_delete = purge_on_delete
+        self.timeout_secs = timeout_secs
         self.clock = clock
-        self.lock = threading.Lock()
+        self._prep_lock = threading.Lock()
+        self._key_locks = _StripedLocks()
         self._prepared: dict[str, Any] = {}
         self.init_schema()
 
-    def _exec(self, cql: str, params: list[Any] | None = None, *, serial_read: bool = False) -> Any:
+    def _exec(
+        self,
+        cql: str,
+        params: list[Any] | None = None,
+        *,
+        serial_read: bool = False,
+        quorum: bool = False,
+    ) -> Any:
         p = list(params or [])
         if hasattr(self.session, "prepare"):
-            stmt = self._prepared.get(cql)
-            if stmt is None:
-                stmt = self.session.prepare(cql)
-                self._prepared[cql] = stmt
+            with self._prep_lock:
+                stmt = self._prepared.get(cql)
+                if stmt is None:
+                    stmt = self.session.prepare(cql)
+                    self._prepared[cql] = stmt
             bound = stmt.bind(p) if p else stmt.bind()
-            if serial_read:
+            if serial_read or quorum:
                 try:
                     from cassandra import ConsistencyLevel  # type: ignore[import-not-found]
 
-                    bound.consistency_level = ConsistencyLevel.LOCAL_SERIAL
+                    bound.consistency_level = (
+                        ConsistencyLevel.LOCAL_SERIAL if serial_read else ConsistencyLevel.LOCAL_QUORUM
+                    )
                 except ImportError:
                     pass
-            return self.session.execute(bound)
-        return self.session.execute(cql, p)
+            return self.session.execute(bound, timeout=self.timeout_secs)
+        return self.session.execute(cql, p, timeout=self.timeout_secs)
 
     def init_schema(self) -> None:
-        with self.lock:
+        with self._prep_lock:
             for ddl in SCHEMA_CQL:
-                self.session.execute(ddl)
+                self.session.execute(ddl, timeout=self.timeout_secs)
 
     def _upsert_object(
         self,
@@ -243,11 +267,12 @@ class CassandraWebhookSink:
             deleted = state is None
             state_json = None if deleted else json.dumps(state, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
-        with self.lock:
+        with self._key_locks.for_key(object_key):
             existing = list(
                 self._exec(
                     "SELECT delivery_id FROM tj_deliveries WHERE delivery_id = ?",
                     [did],
+                    quorum=True,
                 )
             )
             if existing:
@@ -278,7 +303,9 @@ class CassandraWebhookSink:
                         stored_seq = int(raw_seq) if raw_seq is not None else None
                     # Only skip step 2 when a strictly newer seq is already stored.
                     # If stored_seq == seq, this is a retry after a transient step-2 failure.
-                    if stored_seq is None or stored_seq > seq:
+                    if stored_seq is None:
+                        raise RuntimeError(f"object {object_key!r} exists with null seq; retrying")
+                    if stored_seq > seq:
                         self._exec(
                             "INSERT INTO tj_deliveries (delivery_id, received_at) VALUES (?, ?) IF NOT EXISTS",
                             [did, received_at],
@@ -286,13 +313,14 @@ class CassandraWebhookSink:
                         return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
 
                 if deleted and self.purge_on_delete:
-                    self._exec("DELETE FROM tj_events WHERE object_key = ?", [object_key])
+                    self._exec("DELETE FROM tj_events WHERE object_key = ?", [object_key], quorum=True)
                 else:
                     self._exec(
                         "INSERT INTO tj_events "
                         "(object_key, seq, delivery_id, received_at, event_type, event_name, payload_json) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         [object_key, seq, did, received_at, "changed", None, payload_json],
+                        quorum=True,
                     )
                 self._exec(
                     "INSERT INTO tj_deliveries (delivery_id, received_at) VALUES (?, ?) IF NOT EXISTS",
@@ -324,7 +352,26 @@ class CassandraWebhookSink:
                 "(object_key, seq, delivery_id, received_at, event_type, event_name, payload_json) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [object_key, None, did, received_at, "emit", str(event_name) if event_name is not None else None, payload_json],
+                quorum=True,
             )
+            # Post-write tombstone re-check closes the multi-replica emit-vs-delete race window.
+            if self.purge_on_delete:
+                rows_after = list(
+                    self._exec(
+                        "SELECT deleted FROM tj_objects WHERE object_key = ?",
+                        [object_key],
+                        serial_read=True,
+                    )
+                )
+                if rows_after:
+                    r0 = rows_after[0]
+                    if bool(r0["deleted"]) if isinstance(r0, Mapping) else bool(r0[0]):
+                        self._exec("DELETE FROM tj_events WHERE object_key = ?", [object_key], quorum=True)
+                        self._exec(
+                            "INSERT INTO tj_deliveries (delivery_id, received_at) VALUES (?, ?) IF NOT EXISTS",
+                            [did, received_at],
+                        )
+                        return {"ok": True, "purged": True, "deliveryId": did}
             self._exec(
                 "INSERT INTO tj_deliveries (delivery_id, received_at) VALUES (?, ?) IF NOT EXISTS",
                 [did, received_at],
@@ -350,7 +397,7 @@ class AstraWebhookSink:
         self.client = astra_client
         self.purge_on_delete = purge_on_delete
         self.clock = clock
-        self.lock = threading.Lock()
+        self._key_locks = _StripedLocks()
 
     def _record_delivery(self, did: str, received_at: int) -> None:
         try:
@@ -369,6 +416,7 @@ class AstraWebhookSink:
         received_at = int(self.clock())
         did = (delivery_id or "").strip() or f"auto_{uuid.uuid4().hex}"
 
+        payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
         if event_type == "changed":
             seq = payload.get("seq")
             if not isinstance(seq, int) or isinstance(seq, bool):
@@ -377,8 +425,9 @@ class AstraWebhookSink:
             if state is not None and not isinstance(state, Mapping):
                 raise ValueError("changed webhook 'state' must be an object or null")
             deleted = state is None
+            state_json = None if deleted else json.dumps(state, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
-        with self.lock:
+        with self._key_locks.for_key(object_key):
             existing_did = self.client.find("tj_deliveries", {"_id": did}, 1, [])
             if existing_did:
                 return {"ok": True, "duplicate": True, "deliveryId": did}
@@ -389,7 +438,7 @@ class AstraWebhookSink:
                     "class_name": class_name,
                     "object_id": object_id,
                     "seq": seq,
-                    "state": None if deleted else dict(state),
+                    "state_json": state_json,
                     "deleted": deleted,
                     "updated_at": received_at,
                 }
@@ -397,9 +446,9 @@ class AstraWebhookSink:
                 if not applied:
                     current = self.client.find("tj_objects", {"_id": object_key}, 1, [])
                     stored_seq = int(current[0]["data"]["seq"]) if (current and current[0]["data"].get("seq") is not None) else None
-                    # Only skip step 2 when a strictly newer seq is already stored.
-                    # If stored_seq == seq, complete the purge/event write on retry.
-                    if stored_seq is None or stored_seq > seq:
+                    if stored_seq is None:
+                        raise RuntimeError(f"object {object_key!r} exists with null seq; retrying")
+                    if stored_seq > seq:
                         self._record_delivery(did, received_at)
                         return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
                 if deleted and self.purge_on_delete:
@@ -415,7 +464,7 @@ class AstraWebhookSink:
                                     "seq": seq,
                                     "event_type": "changed",
                                     "received_at": received_at,
-                                    "payload": dict(payload),
+                                    "payload_json": payload_json,
                                 }
                             ],
                         )
@@ -441,7 +490,7 @@ class AstraWebhookSink:
                             "event_type": "emit",
                             "event_name": payload.get("name"),
                             "received_at": received_at,
-                            "payload": dict(payload),
+                            "payload_json": payload_json,
                         }
                     ],
                 )
@@ -449,6 +498,12 @@ class AstraWebhookSink:
                 msg = str(exc).lower()
                 if "already exists" not in msg and "duplicate" not in msg:
                     raise
+            if self.purge_on_delete:
+                after = self.client.find("tj_objects", {"_id": object_key}, 1, [])
+                if after and bool(after[0]["data"].get("deleted")):
+                    self.client.delete_many("tj_events", {"object_key": object_key})
+                    self._record_delivery(did, received_at)
+                    return {"ok": True, "purged": True, "deliveryId": did}
             self._record_delivery(did, received_at)
             return {"ok": True, "duplicate": False, "deliveryId": did}
 
@@ -484,8 +539,13 @@ def make_handler(sink: Any, secret: bytes, max_age_secs: int) -> type[BaseHTTPRe
                 if self.headers.get("Transfer-Encoding"):
                     self._send(400, {"error": "Transfer-Encoding is not supported; send Content-Length"})
                     return
-                ts_hdr = (self.headers.get("X-TinyJump-Timestamp") or "").strip()
-                sig_hdr = (self.headers.get("X-TinyJump-Signature") or "").strip()
+                ts_all = self.headers.get_all("X-TinyJump-Timestamp") or []
+                sig_all = self.headers.get_all("X-TinyJump-Signature") or []
+                if len(ts_all) != 1 or len(sig_all) != 1:
+                    self._send(401, {"error": "missing or duplicate webhook authentication headers"})
+                    return
+                ts_hdr = ts_all[0].strip()
+                sig_hdr = sig_all[0].strip()
                 if (
                     not ts_hdr
                     or len(ts_hdr) > 12
@@ -497,8 +557,12 @@ def make_handler(sink: Any, secret: bytes, max_age_secs: int) -> type[BaseHTTPRe
                 ):
                     self._send(401, {"error": "missing or invalid webhook authentication headers"})
                     return
-                length_raw = (self.headers.get("Content-Length") or "").strip()
-                if not DIGITS_RE.match(length_raw):
+                cl_all = self.headers.get_all("Content-Length") or []
+                if len(cl_all) != 1:
+                    self._send(400, {"error": "missing or duplicate Content-Length"})
+                    return
+                length_raw = cl_all[0].strip()
+                if not DIGITS_RE.match(length_raw) or len(length_raw) > 10:
                     self._send(400, {"error": "missing or invalid Content-Length"})
                     return
                 length = int(length_raw)
@@ -523,7 +587,7 @@ def make_handler(sink: Any, secret: bytes, max_age_secs: int) -> type[BaseHTTPRe
                     self._send(400, {"error": str(exc)})
                     return
                 except Exception as exc:  # noqa: BLE001
-                    sys.stderr.write(f"[tj-cassandra-sink] ingest error: {exc}\n")
+                    sys.stderr.write(f"[tj-cassandra-sink] ingest error: {type(exc).__name__}\n")
                     self._send(500, {"error": "internal database error"})
                     return
                 self._send(200, result)
@@ -531,7 +595,8 @@ def make_handler(sink: Any, secret: bytes, max_age_secs: int) -> type[BaseHTTPRe
                 slots.release()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            sys.stderr.write(f"[tj-cassandra-sink] {format % args}\n")
+            path_only = self.path.split("?", 1)[0]
+            sys.stderr.write(f"[tj-cassandra-sink] {self.command} {path_only}\n")
 
     return Handler
 
@@ -541,7 +606,7 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> int:
-    from mcp_server import AstraDataClient, connect_cassandra
+    from mcp_server import AstraDataClient, connect_cassandra, parse_timeout_ms
 
     secret = os.environ.get("CASSANDRA_WEBHOOK_SECRET", "").encode("utf-8")
     if len(secret) < MIN_SECRET_LEN:
@@ -551,21 +616,26 @@ def main() -> int:
     host, port, is_ipv6 = parse_listen_addr(listen)
     env = dict(os.environ)
     purge = env.get("PURGE_ON_DELETE", "") == "1"
+    timeout_secs = parse_timeout_ms(env.get("CASSANDRA_TIMEOUT_MS")) / 1000.0
     session = None
-    if env.get("ASTRA_DB_API_ENDPOINT", "").strip():
-        sink: Any = AstraWebhookSink(AstraDataClient(env), purge_on_delete=purge)
-    else:
-        session = connect_cassandra(env)
-        sink = CassandraWebhookSink(session, purge_on_delete=purge)
-    max_age = parse_max_age(env.get("WEBHOOK_MAX_AGE_SECS"))
-    server_cls = _IPv6ThreadingHTTPServer if is_ipv6 else ThreadingHTTPServer
-    httpd = server_cls((host, port), make_handler(sink, secret, max_age))
-    sys.stderr.write(f"[tj-cassandra-sink] listening on http://{listen}/webhooks/tinyjump\n")
+    httpd = None
     try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        if env.get("ASTRA_DB_API_ENDPOINT", "").strip():
+            sink: Any = AstraWebhookSink(AstraDataClient(env), purge_on_delete=purge)
+        else:
+            session = connect_cassandra(env)
+            sink = CassandraWebhookSink(session, purge_on_delete=purge, timeout_secs=timeout_secs)
+        max_age = parse_max_age(env.get("WEBHOOK_MAX_AGE_SECS"))
+        server_cls = _IPv6ThreadingHTTPServer if is_ipv6 else ThreadingHTTPServer
+        httpd = server_cls((host, port), make_handler(sink, secret, max_age))
+        sys.stderr.write(f"[tj-cassandra-sink] listening on http://{listen}/webhooks/tinyjump\n")
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
     finally:
+        if httpd is not None:
+            httpd.server_close()
         cluster = getattr(session, "cluster", None)
         if cluster is not None and callable(getattr(cluster, "shutdown", None)):
             cluster.shutdown()

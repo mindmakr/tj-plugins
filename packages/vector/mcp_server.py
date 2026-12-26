@@ -15,7 +15,6 @@ optional `VECTOR_EMBED_API_KEY`) compatible with OpenAI, Ollama, and Gemini.
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import json
 import math
@@ -180,25 +179,13 @@ def validate_min_score(min_score: Any) -> float | None:
     if min_score is None:
         return None
     val = _to_finite_float(min_score, "minScore")
-    # Default sentinel -1 means no threshold.
-    if val <= -1.0:
+    # Default sentinel -1 means no threshold; values below -1 work for unbounded dot products.
+    if val == -1.0:
         return None
     return val
 
 
-def validate_metadata(meta: Any) -> dict[str, Any]:
-    if meta is None:
-        return {}
-    if not isinstance(meta, dict):
-        raise ValueError("metadata must be a JSON object")
-    _check_json_safe(meta, depth=0)
-    encoded = json.dumps(meta, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    if len(encoded) > MAX_METADATA_BYTES:
-        raise ValueError(f"metadata exceeds max size ({MAX_METADATA_BYTES} bytes)")
-    return dict(meta)
-
-
-def _check_json_safe(value: Any, depth: int) -> None:
+def _check_json_safe(value: Any, depth: int, *, reject_reserved: bool = False) -> None:
     if depth > MAX_FILTER_DEPTH:
         raise ValueError(f"object nesting exceeds max depth ({MAX_FILTER_DEPTH})")
     if value is None or isinstance(value, (bool, str)):
@@ -208,15 +195,29 @@ def _check_json_safe(value: Any, depth: int) -> None:
         return
     if isinstance(value, list):
         for item in value:
-            _check_json_safe(item, depth + 1)
+            _check_json_safe(item, depth + 1, reject_reserved=reject_reserved)
         return
     if isinstance(value, dict):
         for k, v in value.items():
             if not isinstance(k, str) or any(ord(c) < 32 or ord(c) == 127 for c in k):
                 raise ValueError(f"invalid metadata key: {k!r}")
-            _check_json_safe(v, depth + 1)
+            if reject_reserved and (k in RESERVED_META_KEYS or k.startswith("_tj")):
+                raise ValueError(f"reserved metadata key not allowed: {k!r}")
+            _check_json_safe(v, depth + 1, reject_reserved=reject_reserved)
         return
     raise ValueError(f"unsupported metadata value type: {type(value).__name__}")
+
+
+def validate_metadata(meta: Any) -> dict[str, Any]:
+    if meta is None:
+        return {}
+    if not isinstance(meta, dict):
+        raise ValueError("metadata must be a JSON object")
+    _check_json_safe(meta, depth=0, reject_reserved=True)
+    encoded = json.dumps(meta, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(encoded) > MAX_METADATA_BYTES:
+        raise ValueError(f"metadata exceeds max size ({MAX_METADATA_BYTES} bytes)")
+    return dict(meta)
 
 
 def validate_filter(flt: Any, *, require_non_empty: bool = False) -> dict[str, Any] | None:
@@ -270,11 +271,25 @@ def validate_filter(flt: Any, *, require_non_empty: bool = False) -> dict[str, A
     return out
 
 
+def _lookup_dotted(metadata: Mapping[str, Any], field: str) -> Any:
+    if field in metadata:
+        return metadata[field]
+    if "." not in field:
+        return None
+    cur: Any = metadata
+    for part in field.split("."):
+        if isinstance(cur, Mapping) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
 def match_filter(metadata: Mapping[str, Any], flt: Mapping[str, Any] | None) -> bool:
     if not flt:
         return True
     for field, ops in flt.items():
-        actual = metadata.get(field)
+        actual = _lookup_dotted(metadata, field)
         for op, expected in ops.items():
             if op == "$eq":
                 if type(actual) is bool or type(expected) is bool:
@@ -392,6 +407,14 @@ def rrf_fuse(matches: list[dict[str, Any]], query_text: str, limit: int, *, k: i
     return result
 
 
+def _redact_text(text: str, secrets: tuple[str, ...]) -> str:
+    out = text
+    for secret in secrets:
+        if secret:
+            out = out.replace(secret, "[REDACTED]")
+    return out
+
+
 def _http_json(
     opener: Any,
     method: str,
@@ -408,7 +431,7 @@ def _http_json(
         hdrs.update(headers)
     data = None
     if body is not None:
-        data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        data = json.dumps(body, separators=(",", ":"), allow_nan=False).encode("utf-8")
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
@@ -429,24 +452,20 @@ def _http_json(
             return json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except urllib.error.HTTPError as exc:
         try:
-            detail = exc.read(1024).decode("utf-8", errors="replace")[:400]
+            # Redact across the full bounded buffer BEFORE slicing to prevent prefix leaks.
+            detail = _redact_text(exc.read(4096).decode("utf-8", errors="replace"), redact_secrets)[:400]
         finally:
             try:
                 exc.close()
             except Exception:  # noqa: BLE001
                 pass
-        for secret in redact_secrets:
-            if secret:
-                detail = detail.replace(secret, "[REDACTED]")
         raise RuntimeError(f"vector HTTP {method} failed (HTTP {exc.code}): {detail}") from None
     except urllib.error.URLError as exc:
-        msg = str(exc.reason)
-        for secret in redact_secrets:
-            if secret:
-                msg = msg.replace(secret, "[REDACTED]")
+        msg = _redact_text(str(exc.reason), redact_secrets)[:400]
         raise RuntimeError(f"vector HTTP {method} network error: {msg}") from None
     except (TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise RuntimeError(f"vector HTTP {method} error: {exc}") from None
+        msg = _redact_text(str(exc), redact_secrets)[:400]
+        raise RuntimeError(f"vector HTTP {method} error: {msg}") from None
 
 
 def _ensure_safe_dir(raw_dir: str) -> Path:
@@ -688,36 +707,43 @@ class LocalVectorBackend:
 
     def upsert(self, collection: str, points: list[dict[str, Any]]) -> dict[str, Any]:
         with self.lock:
-            dims, _ = self._get_collection(collection)
-            rows = []
-            for p in points:
-                pid = validate_point_id(p["id"])
-                text = p["text"]
-                if not isinstance(text, str) or len(text) > MAX_TEXT_LEN:
-                    raise ValueError(f"point text must be a string <= {MAX_TEXT_LEN} characters")
-                meta = validate_metadata(p["metadata"])
-                vec = validate_vector(p["vector"], expected_dims=dims)
-                rows.append(
-                    (
-                        collection,
-                        pid,
-                        json.dumps(vec, separators=(",", ":"), allow_nan=False),
-                        text,
-                        json.dumps(meta, separators=(",", ":"), sort_keys=True, allow_nan=False),
+            try:
+                dims, _ = self._get_collection(collection)
+                rows = []
+                for p in points:
+                    pid = validate_point_id(p["id"])
+                    text = p["text"]
+                    if not isinstance(text, str) or len(text) > MAX_TEXT_LEN:
+                        raise ValueError(f"point text must be a string <= {MAX_TEXT_LEN} characters")
+                    meta = validate_metadata(p["metadata"])
+                    vec = validate_vector(p["vector"], expected_dims=dims)
+                    rows.append(
+                        (
+                            collection,
+                            pid,
+                            json.dumps(vec, separators=(",", ":"), allow_nan=False),
+                            text,
+                            json.dumps(meta, separators=(",", ":"), sort_keys=True, allow_nan=False),
+                        )
                     )
+                self.con.executemany(
+                    """
+                    INSERT INTO points (collection, id, vector_json, text, metadata_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(collection, id) DO UPDATE SET
+                      vector_json = excluded.vector_json,
+                      text = excluded.text,
+                      metadata_json = excluded.metadata_json
+                    """,
+                    rows,
                 )
-            self.con.executemany(
-                """
-                INSERT INTO points (collection, id, vector_json, text, metadata_json)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(collection, id) DO UPDATE SET
-                  vector_json = excluded.vector_json,
-                  text = excluded.text,
-                  metadata_json = excluded.metadata_json
-                """,
-                rows,
-            )
-            self.con.commit()
+                self.con.commit()
+            except Exception:
+                try:
+                    self.con.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
         return {"ok": True, "count": len(rows)}
 
     def search(
@@ -729,22 +755,22 @@ class LocalVectorBackend:
         query_text: str,
         min_score: float | None,
     ) -> list[dict[str, Any]]:
+        candidates: list[dict[str, Any]] = []
         with self.lock:
             dims, distance = self._get_collection(collection)
             q_vec = validate_vector(vector, expected_dims=dims)
-            rows = self.con.execute(
+            cur = self.con.execute(
                 "SELECT id, vector_json, text, metadata_json FROM points WHERE collection = ?",
                 (collection,),
-            ).fetchall()
-        candidates: list[dict[str, Any]] = []
-        for pid, vec_json, text, meta_json in rows:
-            meta = json.loads(meta_json)
-            if not match_filter(meta, flt):
-                continue
-            sc = score_vector(q_vec, json.loads(vec_json), distance)
-            if min_score is not None and sc < min_score:
-                continue
-            candidates.append({"id": pid, "score": sc, "text": text, "metadata": meta})
+            )
+            for pid, vec_json, text, meta_json in cur:
+                meta = json.loads(meta_json)
+                if not match_filter(meta, flt):
+                    continue
+                sc = score_vector(q_vec, json.loads(vec_json), distance)
+                if min_score is not None and sc < min_score:
+                    continue
+                candidates.append({"id": pid, "score": sc, "text": text, "metadata": meta})
         candidates.sort(key=lambda m: m["score"], reverse=True)
         if query_text.strip():
             pool = candidates[: max(limit * 4, 50)]
@@ -789,20 +815,27 @@ class LocalVectorBackend:
 
     def delete_by_filter(self, collection: str, flt: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
-            self._get_collection(collection)
-            rows = self.con.execute(
-                "SELECT id, metadata_json FROM points WHERE collection = ?",
-                (collection,),
-            ).fetchall()
-            to_delete = [pid for pid, meta_json in rows if match_filter(json.loads(meta_json), flt)]
-            for start in range(0, len(to_delete), MAX_SQLITE_DELETE_CHUNK):
-                chunk = to_delete[start : start + MAX_SQLITE_DELETE_CHUNK]
-                placeholders = ",".join("?" for _ in chunk)
-                self.con.execute(
-                    f"DELETE FROM points WHERE collection = ? AND id IN ({placeholders})",
-                    [collection, *chunk],
+            try:
+                self._get_collection(collection)
+                cur = self.con.execute(
+                    "SELECT id, metadata_json FROM points WHERE collection = ?",
+                    (collection,),
                 )
-            self.con.commit()
+                to_delete = [pid for pid, meta_json in cur if match_filter(json.loads(meta_json), flt)]
+                for start in range(0, len(to_delete), MAX_SQLITE_DELETE_CHUNK):
+                    chunk = to_delete[start : start + MAX_SQLITE_DELETE_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    self.con.execute(
+                        f"DELETE FROM points WHERE collection = ? AND id IN ({placeholders})",
+                        [collection, *chunk],
+                    )
+                self.con.commit()
+            except Exception:
+                try:
+                    self.con.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
         return {"ok": True, "count": len(to_delete)}
 
 
@@ -856,12 +889,25 @@ class QdrantBackend:
         return out
 
     def create_collection(self, name: str, dimensions: int, distance: str) -> dict[str, Any]:
-        self._req(
-            "PUT",
-            f"/collections/{urllib.parse.quote(name, safe='')}",
-            body={"vectors": {"size": dimensions, "distance": self._DIST_TO_QDRANT[distance]}},
-        )
-        return {"name": name, "dimensions": dimensions, "distance": distance, "count": 0}
+        try:
+            self._req(
+                "PUT",
+                f"/collections/{urllib.parse.quote(name, safe='')}",
+                body={"vectors": {"size": dimensions, "distance": self._DIST_TO_QDRANT[distance]}},
+            )
+            return {"name": name, "dimensions": dimensions, "distance": distance, "count": 0}
+        except RuntimeError as exc:
+            if "HTTP 409" not in str(exc) and "already exists" not in str(exc).lower():
+                raise
+            info = (self._req("GET", f"/collections/{urllib.parse.quote(name, safe='')}").get("result") or {})
+            vcfg = ((info.get("config") or {}).get("params") or {}).get("vectors") or {}
+            ex_dims = int(vcfg.get("size", 0)) if isinstance(vcfg, dict) else 0
+            ex_dist = self._QDRANT_TO_DIST.get(str(vcfg.get("distance", "")).lower(), "")
+            if ex_dims and ex_dims != dimensions or (ex_dist and ex_dist != distance):
+                raise ValueError(
+                    f"collection {name!r} already exists with dimensions={ex_dims}, distance={ex_dist!r}"
+                ) from None
+            return {"name": name, "dimensions": ex_dims or dimensions, "distance": ex_dist or distance, "count": int(info.get("points_count") or 0)}
 
     def upsert(self, collection: str, points: list[dict[str, Any]]) -> dict[str, Any]:
         q_points = []
@@ -1028,17 +1074,21 @@ class PineconeBackend:
     def get(self, collection: str, ids: list[str]) -> list[dict[str, Any]]:
         if not ids:
             return []
-        qs = urllib.parse.urlencode([("namespace", collection), *[("ids", i) for i in ids]])
-        data = self._req("GET", f"/vectors/fetch?{qs}")
-        vectors = data.get("vectors") or {}
         out: list[dict[str, Any]] = []
-        for pid in ids:
-            item = vectors.get(pid)
-            if not item:
-                continue
-            meta = dict(item.get("metadata") or {})
-            text = str(meta.pop("_tj_text", ""))
-            out.append({"id": pid, "vector": list(item.get("values") or []), "text": text, "metadata": meta})
+        # Chunk GET /vectors/fetch to keep query strings well under 8 KiB proxy URI limits.
+        chunk_size = 20
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start : start + chunk_size]
+            qs = urllib.parse.urlencode([("namespace", collection), *[("ids", i) for i in chunk]])
+            data = self._req("GET", f"/vectors/fetch?{qs}")
+            vectors = data.get("vectors") or {}
+            for pid in chunk:
+                item = vectors.get(pid)
+                if not item:
+                    continue
+                meta = dict(item.get("metadata") or {})
+                text = str(meta.pop("_tj_text", ""))
+                out.append({"id": pid, "vector": list(item.get("values") or []), "text": text, "metadata": meta})
         return out
 
     def delete_by_ids(self, collection: str, ids: list[str]) -> dict[str, Any]:
@@ -1520,7 +1570,7 @@ class VectorMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-vector", "version": "1.0.0"},
+                    "serverInfo": {"name": "tinyjump-vector", "version": "1.0.1"},
                 },
             }
 
@@ -1536,11 +1586,18 @@ class VectorMcpServer:
             try:
                 value = self.call_tool(tool_name, tool_args)
             except Exception as exc:  # noqa: BLE001 - report tool failures cleanly over MCP
+                secrets = tuple(
+                    s
+                    for k in ("QDRANT_API_KEY", "PINECONE_API_KEY", "CHROMA_API_KEY", "VECTOR_EMBED_API_KEY")
+                    for s in (self.env.get(k, ""), self.env.get(k, "").strip())
+                    if s
+                )
+                err_msg = _redact_text(str(exc), secrets)[:400]
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": str(exc)}],
+                        "content": [{"type": "text", "text": err_msg}],
                         "isError": True,
                     },
                 }
@@ -1560,13 +1617,22 @@ class VectorMcpServer:
 def main() -> int:
     server = VectorMcpServer()
     try:
-        for raw_line in sys.stdin:
+        while True:
+            raw_line = sys.stdin.readline(MAX_RESPONSE_BYTES + 1)
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_RESPONSE_BYTES and not raw_line.endswith("\n"):
+                while True:
+                    chunk = sys.stdin.readline(MAX_RESPONSE_BYTES)
+                    if not chunk or chunk.endswith("\n"):
+                        break
+                continue
             line = raw_line.strip()
             if not line:
                 continue
             try:
                 msg = json.loads(line, parse_constant=_reject_json_constant)
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
             if not isinstance(msg, dict):
                 continue

@@ -38,9 +38,15 @@ DEFAULT_MAX_AGE_SECS = 300
 MAX_ALLOWED_AGE_SECS = 3600
 MAX_BODY_BYTES = 2 * 1024 * 1024
 HANDLER_TIMEOUT_SECS = 30
+MAX_LOCAL_HISTORY = 5000
 HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 DIGITS_RE = re.compile(r"^[0-9]+\Z")
 SAFE_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+
+CONSTRAINT_CYPHER: tuple[str, ...] = (
+    "CREATE CONSTRAINT tj_delivery_id IF NOT EXISTS FOR (d:TjDelivery) REQUIRE d.id IS UNIQUE",
+    "CREATE CONSTRAINT tj_object_id IF NOT EXISTS FOR (n:TjObject) REQUIRE n.id IS UNIQUE",
+)
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -197,6 +203,23 @@ class GraphWebhookSink:
                 return self._ingest_local(did, event_type, object_key, class_name, object_id, payload, received_at)
             return self._ingest_cypher(did, event_type, object_key, class_name, object_id, payload, received_at)
 
+    def ensure_constraints(self) -> None:
+        """Creates uniqueness constraints for concurrent multi-replica safety on Neo4j 5+."""
+        if self._is_local():
+            return
+        for ddl in CONSTRAINT_CYPHER:
+            self.backend.write(ddl, {})
+
+    def _prune_local_history(self) -> None:
+        events = self.backend.data.get("events", [])
+        if len(events) > MAX_LOCAL_HISTORY:
+            self.backend.data["events"] = events[-MAX_LOCAL_HISTORY:]
+        deliveries = self.backend.data.get("deliveries", {})
+        if len(deliveries) > MAX_LOCAL_HISTORY:
+            excess = len(deliveries) - MAX_LOCAL_HISTORY
+            for k in list(deliveries.keys())[:excess]:
+                del deliveries[k]
+
     def _ingest_local(
         self,
         did: str,
@@ -223,6 +246,7 @@ class GraphWebhookSink:
                     seq = payload["seq"]
                     if existing is not None and int(existing["props"].get("seq", -1)) >= seq:
                         self.backend.data["deliveries"][did] = {"received_at": received_at}
+                        self._prune_local_history()
                         self.backend._save()
                         return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
                     state = payload.get("state")
@@ -240,6 +264,7 @@ class GraphWebhookSink:
                                 ev for ev in self.backend.data.get("events", []) if ev.get("object_key") != object_key
                             ]
                         self.backend.data["deliveries"][did] = {"received_at": received_at}
+                        self._prune_local_history()
                         self.backend._save()
                         return {"ok": True, "duplicate": False, "deleted": True, "deliveryId": did}
                     props = {
@@ -249,19 +274,21 @@ class GraphWebhookSink:
                         "seq": seq,
                         "deleted": False,
                         "state_json": json.dumps(state, separators=(",", ":"), sort_keys=True, allow_nan=False),
-                        **flatten_state_props(state),
+                        **{k: v for k, v in flatten_state_props(state).items() if v is not None},
                     }
                     self.backend.data["nodes"][nid] = {"labels": ["TjObject", class_name], "props": props}
                     self.backend.data.setdefault("events", []).append(
                         {"delivery_id": did, "object_key": object_key, "seq": seq, "event_type": "changed", "received_at": received_at}
                     )
                     self.backend.data["deliveries"][did] = {"received_at": received_at}
+                    self._prune_local_history()
                     self.backend._save()
                     return {"ok": True, "duplicate": False, "deliveryId": did}
 
                 # emit event: drop if tombstoned and PURGE_ON_DELETE=1.
                 if self.purge_on_delete and existing is not None and bool(existing["props"].get("deleted")):
                     self.backend.data["deliveries"][did] = {"received_at": received_at}
+                    self._prune_local_history()
                     self.backend._save()
                     return {"ok": True, "purged": True, "deliveryId": did}
                 event_name = payload.get("name")
@@ -275,11 +302,18 @@ class GraphWebhookSink:
                     }
                 )
                 self.backend.data["deliveries"][did] = {"received_at": received_at}
+                self._prune_local_history()
                 self.backend._save()
                 return {"ok": True, "duplicate": False, "deliveryId": did}
             except Exception:
                 self.backend.data = snapshot
                 raise
+
+    def _run_cypher_rows(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if hasattr(self.backend, "write_rows"):
+            return list(self.backend.write_rows(cypher, params))
+        self.backend.write(cypher, params)
+        return []
 
     def _ingest_cypher(
         self,
@@ -296,7 +330,7 @@ class GraphWebhookSink:
             seq = payload["seq"]
             state = payload.get("state")
             if state is None:
-                # Single atomic statement: dedup -> detach edges -> replace node with minimal tombstone -> optional event purge.
+                # Single atomic statement: dedup -> strip secondary label & tombstone -> detach edges -> optional event purge.
                 purge_clause = (
                     "OPTIONAL MATCH (ev:TjEvent {object_key: $key}) "
                     "FOREACH (_ IN CASE WHEN shouldApply AND ev IS NOT NULL THEN [1] ELSE [] END | DETACH DELETE ev) "
@@ -311,7 +345,7 @@ class GraphWebhookSink:
                     "MERGE (n:TjObject {id: $key}) "
                     "WITH n, (n.seq IS NULL OR n.seq < $seq) AS shouldApply "
                     "FOREACH (_ IN CASE WHEN shouldApply THEN [1] ELSE [] END | "
-                    "  SET n = {id: $key, seq: $seq, deleted: true}) "
+                    f"  SET n = {{id: $key, seq: $seq, deleted: true}} REMOVE n:{class_name}) "
                     "WITH n, shouldApply "
                     "OPTIONAL MATCH (n)-[r]-() "
                     "FOREACH (_ IN CASE WHEN shouldApply AND r IS NOT NULL THEN [1] ELSE [] END | DELETE r) "
@@ -319,7 +353,11 @@ class GraphWebhookSink:
                     + purge_clause
                     + "RETURN shouldApply"
                 )
-                self.backend.write(cypher, {"did": did, "key": object_key, "seq": seq, "ts": received_at})
+                rows = self._run_cypher_rows(cypher, {"did": did, "key": object_key, "seq": seq, "ts": received_at})
+                if not rows and hasattr(self.backend, "write_rows"):
+                    return {"ok": True, "duplicate": True, "deliveryId": did}
+                if rows and not bool(rows[0].get("shouldApply", True)):
+                    return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
                 return {"ok": True, "duplicate": False, "deleted": True, "deliveryId": did}
 
             props = {
@@ -343,7 +381,13 @@ class GraphWebhookSink:
                 "  CREATE (:TjEvent {delivery_id: $did, object_key: $key, seq: $seq, event_type: 'changed', received_at: $ts})) "
                 "RETURN shouldApply"
             )
-            self.backend.write(cypher, {"did": did, "key": object_key, "seq": seq, "props": props, "ts": received_at})
+            rows = self._run_cypher_rows(
+                cypher, {"did": did, "key": object_key, "seq": seq, "props": props, "ts": received_at}
+            )
+            if not rows and hasattr(self.backend, "write_rows"):
+                return {"ok": True, "duplicate": True, "deliveryId": did}
+            if rows and not bool(rows[0].get("shouldApply", True)):
+                return {"ok": True, "stale": True, "deliveryId": did, "seq": seq}
             return {"ok": True, "duplicate": False, "deliveryId": did}
 
         # emit event: single atomic statement respecting tombstone when PURGE_ON_DELETE=1.
@@ -360,14 +404,22 @@ class GraphWebhookSink:
                 "  CREATE (:TjEvent {delivery_id: $did, object_key: $key, event_type: 'emit', event_name: $ename, received_at: $ts})) "
                 "RETURN shouldEmit"
             )
-        else:
-            cypher = (
-                "OPTIONAL MATCH (existing:TjDelivery {id: $did}) "
-                "WITH existing WHERE existing IS NULL "
-                "MERGE (d:TjDelivery {id: $did}) ON CREATE SET d.received_at = $ts "
-                "CREATE (:TjEvent {delivery_id: $did, object_key: $key, event_type: 'emit', event_name: $ename, received_at: $ts})"
-            )
-        self.backend.write(cypher, {"did": did, "key": object_key, "ename": event_name, "ts": received_at})
+            rows = self._run_cypher_rows(cypher, {"did": did, "key": object_key, "ename": event_name, "ts": received_at})
+            if not rows and hasattr(self.backend, "write_rows"):
+                return {"ok": True, "duplicate": True, "deliveryId": did}
+            if rows and not bool(rows[0].get("shouldEmit", True)):
+                return {"ok": True, "purged": True, "deliveryId": did}
+            return {"ok": True, "duplicate": False, "deliveryId": did}
+        cypher = (
+            "OPTIONAL MATCH (existing:TjDelivery {id: $did}) "
+            "WITH existing WHERE existing IS NULL "
+            "MERGE (d:TjDelivery {id: $did}) ON CREATE SET d.received_at = $ts "
+            "CREATE (:TjEvent {delivery_id: $did, object_key: $key, event_type: 'emit', event_name: $ename, received_at: $ts}) "
+            "RETURN true AS emitted"
+        )
+        rows = self._run_cypher_rows(cypher, {"did": did, "key": object_key, "ename": event_name, "ts": received_at})
+        if not rows and hasattr(self.backend, "write_rows"):
+            return {"ok": True, "duplicate": True, "deliveryId": did}
         return {"ok": True, "duplicate": False, "deliveryId": did}
 
 
@@ -415,8 +467,12 @@ def make_handler(sink: GraphWebhookSink, secret: bytes, max_age_secs: int) -> ty
                 ):
                     self._send(401, {"error": "missing or invalid webhook authentication headers"})
                     return
-                length_raw = (self.headers.get("Content-Length") or "").strip()
-                if not DIGITS_RE.match(length_raw):
+                cl_all = self.headers.get_all("Content-Length") or []
+                if len(cl_all) != 1:
+                    self._send(400, {"error": "missing or duplicate Content-Length"})
+                    return
+                length_raw = cl_all[0].strip()
+                if not DIGITS_RE.match(length_raw) or len(length_raw) > 10:
                     self._send(400, {"error": "missing or invalid Content-Length"})
                     return
                 length = int(length_raw)
@@ -441,7 +497,7 @@ def make_handler(sink: GraphWebhookSink, secret: bytes, max_age_secs: int) -> ty
                     self._send(400, {"error": str(exc)})
                     return
                 except Exception as exc:  # noqa: BLE001
-                    sys.stderr.write(f"[tj-graph-sink] ingest error: {exc}\n")
+                    sys.stderr.write(f"[tj-graph-sink] ingest error: {type(exc).__name__}\n")
                     self._send(500, {"error": "internal graph sink error"})
                     return
                 self._send(200, result)
@@ -449,7 +505,8 @@ def make_handler(sink: GraphWebhookSink, secret: bytes, max_age_secs: int) -> ty
                 slots.release()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            sys.stderr.write(f"[tj-graph-sink] {format % args}\n")
+            path_only = self.path.split("?", 1)[0]
+            sys.stderr.write(f"[tj-graph-sink] {self.command} {path_only}\n")
 
     return Handler
 
@@ -469,16 +526,28 @@ def main() -> int:
     host, port, is_ipv6 = parse_listen_addr(listen)
     env = dict(os.environ)
     backend = build_backend(env)
-    sink = GraphWebhookSink(backend, purge_on_delete=env.get("PURGE_ON_DELETE", "") == "1")
-    max_age = parse_max_age(env.get("WEBHOOK_MAX_AGE_SECS"))
-    server_cls = _IPv6ThreadingHTTPServer if is_ipv6 else ThreadingHTTPServer
-    httpd = server_cls((host, port), make_handler(sink, secret, max_age))
-    sys.stderr.write(f"[tj-graph-sink] listening on http://{listen}/webhooks/tinyjump\n")
+    httpd = None
     try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        sink = GraphWebhookSink(backend, purge_on_delete=env.get("PURGE_ON_DELETE", "") == "1")
+        if env.get("GRAPH_ENSURE_CONSTRAINTS", "1") == "1":
+            if env.get("GRAPH_ALLOW_ADMIN", "") == "1":
+                sink.ensure_constraints()
+            elif not sink._is_local():
+                sys.stderr.write(
+                    "[tj-graph-sink] warning: skipping ensure_constraints() (set GRAPH_ALLOW_ADMIN=1 once "
+                    "or create unique constraints on :TjDelivery(id) and :TjObject(id) for multi-replica safety)\n"
+                )
+        max_age = parse_max_age(env.get("WEBHOOK_MAX_AGE_SECS"))
+        server_cls = _IPv6ThreadingHTTPServer if is_ipv6 else ThreadingHTTPServer
+        httpd = server_cls((host, port), make_handler(sink, secret, max_age))
+        sys.stderr.write(f"[tj-graph-sink] listening on http://{listen}/webhooks/tinyjump\n")
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
     finally:
+        if httpd is not None:
+            httpd.server_close()
         close = getattr(backend, "close", None)
         if callable(close):
             close()

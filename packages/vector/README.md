@@ -10,9 +10,11 @@ Set `VECTOR_BACKEND` (`local` | `qdrant` | `pinecone` | `chroma`), or let it aut
 | Backend | Required env | Optional env |
 |---|---|---|
 | `local` (SQLite dev store) | `VECTOR_LOCAL_DIR` | `VECTOR_ALLOW_WRITE` |
-| `qdrant` (self-hosted / Cloud) | `QDRANT_URL` | `QDRANT_API_KEY`, `VECTOR_ALLOW_INSECURE` |
-| `pinecone` (data plane) | `PINECONE_HOST`, `PINECONE_API_KEY` | `VECTOR_TIMEOUT_MS` |
-| `chroma` (v2 REST API) | `CHROMA_URL` | `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE` |
+| `qdrant` (self-hosted / Cloud) | `QDRANT_URL` | `QDRANT_API_KEY`, `VECTOR_ALLOW_WRITE`, `VECTOR_ALLOW_INSECURE`, `VECTOR_TIMEOUT_MS` |
+| `pinecone` (data plane) | `PINECONE_HOST`, `PINECONE_API_KEY` | `VECTOR_ALLOW_WRITE`, `VECTOR_ALLOW_INSECURE`, `VECTOR_TIMEOUT_MS` |
+| `chroma` (v2 REST API) | `CHROMA_URL` | `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`, `VECTOR_ALLOW_WRITE`, `VECTOR_ALLOW_INSECURE`, `VECTOR_TIMEOUT_MS` |
+
+> Note: `ChromaBackend.collections()` always returns `dimensions: 0, count: 0` because Chroma v2's collection listing endpoint omits vector dimensions and counts.
 
 Optional embeddings endpoint (for `upsertText` / `searchText` and `webhook_sink.py`):
 - `VECTOR_EMBED_URL` — e.g. `https://api.openai.com/v1/embeddings`, `http://127.0.0.1:11434/v1/embeddings`, or `https://generativelanguage.googleapis.com/v1beta/openai/embeddings`
@@ -105,12 +107,13 @@ const matches = await searchText(
 Environment variables for `webhook_sink.py`:
 - `VECTOR_WEBHOOK_SECRET` (required, >= 16 bytes)
 - `VECTOR_WEBHOOK_LISTEN` (default `127.0.0.1:9596`, supports IPv6 `[::1]:9596`)
+- `WEBHOOK_MAX_AGE_SECS` (default `300`, max `3600`)
 - `VECTOR_COLLECTION` (default `tj_objects`)
 - `VECTOR_TEXT_FIELDS` (default `title,body,text,summary,description,content`)
 - `VECTOR_VECTOR_FIELD` (optional field name holding precomputed `number[]` embeddings)
 - `VECTOR_METADATA_FIELDS` (optional comma-separated list of extra non-PII fields to index)
 - `VECTOR_SINK_STATE_DB` (SQLite ledger path for `delivery_id` dedup and monotone `seq` checks; defaults inside `VECTOR_LOCAL_DIR` only when backend is `local`, else `./vector_sink_state.db`)
-- `PURGE_ON_DELETE=1` to scrub `object_key` from `tj_deliveries` and drop late `emit` events for erased objects while retaining the minimal `tj_objects` tombstone row (`deleted=1`, `seq`) for monotone `seq` guarding.
+- `PURGE_ON_DELETE=1` to scrub `object_key` from `tj_deliveries`, drop late `emit` events for erased objects, and hash `tj_objects` tombstones with a per-DB random-keyed HMAC-SHA256 (`hmac:<hex>`) so no plaintext or dictionary-linkable identifier remains while monotone `seq` guarding continues working.
 
 ## Privacy & testing
 

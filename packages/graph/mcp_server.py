@@ -91,6 +91,30 @@ ADMIN_TOKENS = frozenset(
     }
 )
 
+ADMIN_CREATE_TARGETS = frozenset(
+    {"USER", "ROLE", "DATABASE", "ALIAS", "INDEX", "CONSTRAINT", "PRIVILEGE", "PRIVILEGES", "SERVER", "TRIGGER"}
+)
+ADMIN_CREATE_MODIFIERS = frozenset(
+    {
+        "OR",
+        "REPLACE",
+        "RANGE",
+        "TEXT",
+        "POINT",
+        "FULLTEXT",
+        "VECTOR",
+        "LOOKUP",
+        "COMPOSITE",
+        "IMMUTABLE",
+        "UNIQUE",
+        "BTREE",
+        "NODE",
+        "RELATIONSHIP",
+        "EDGE",
+    }
+)
+DB_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,62}\Z")
+
 VALID_DIRECTIONS = frozenset({"out", "in", "both"})
 
 DEFAULT_MAX_ROWS = 1000
@@ -98,6 +122,8 @@ MAX_ROWS_CEILING = 10000
 DEFAULT_TIMEOUT_MS = 15000
 MAX_TIMEOUT_MS = 120000
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_STDIN_LINE_BYTES = 4 * 1024 * 1024
+MAX_PARAM_ITEMS = 2048
 MAX_DEPTH = 4
 MAX_HOPS = 10
 MAX_LIMIT = 500
@@ -107,6 +133,22 @@ MAX_PROPS = 128
 
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"invalid JSON constant: {token}")
+
+
+def redact_secrets(text: str, env: Mapping[str, str] | None = None, extra: tuple[str, ...] = ()) -> str:
+    out = text
+    candidates: list[str] = list(extra)
+    if env is not None:
+        user = env.get("GRAPH_USER", "").strip()
+        pw = env.get("GRAPH_PASSWORD", "")
+        bearer = env.get("GRAPH_BEARER_TOKEN", "")
+        candidates.extend([pw, pw.strip(), bearer, bearer.strip()])
+        if user and pw:
+            candidates.append(base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii"))
+    for s in candidates:
+        if s:
+            out = out.replace(s, "[REDACTED]")
+    return out
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -199,7 +241,7 @@ def validate_params(params: Any) -> dict[str, Any]:
         return {}
     if not isinstance(params, dict):
         raise ValueError("params must be a JSON object")
-    _check_json_safe(params, 0)
+    _check_json_safe(params, 0, [0])
     out: dict[str, Any] = {}
     for k, v in params.items():
         validate_ident(k, "parameter key")
@@ -207,9 +249,12 @@ def validate_params(params: Any) -> dict[str, Any]:
     return out
 
 
-def _check_json_safe(val: Any, depth: int) -> None:
+def _check_json_safe(val: Any, depth: int, count: list[int]) -> None:
     if depth > 8:
         raise ValueError("params nesting exceeds max depth (8)")
+    count[0] += 1
+    if count[0] > MAX_PARAM_ITEMS:
+        raise ValueError(f"params exceeds max element count ({MAX_PARAM_ITEMS})")
     if val is None or isinstance(val, (bool, str, int)):
         return
     if isinstance(val, float):
@@ -218,13 +263,13 @@ def _check_json_safe(val: Any, depth: int) -> None:
         return
     if isinstance(val, list):
         for item in val:
-            _check_json_safe(item, depth + 1)
+            _check_json_safe(item, depth + 1, count)
         return
     if isinstance(val, dict):
         for k, v in val.items():
             if not isinstance(k, str) or any(ord(c) < 32 or ord(c) == 127 for c in k):
                 raise ValueError(f"invalid param key: {k!r}")
-            _check_json_safe(v, depth + 1)
+            _check_json_safe(v, depth + 1, count)
         return
     raise ValueError(f"unsupported param type: {type(val).__name__}")
 
@@ -389,14 +434,16 @@ def scan_cypher(cypher: str) -> tuple[str, list[str], bool]:
             i += 1
             while i < n and (cypher[i].isalnum() or cypher[i] == "_"):
                 i += 1
-            # Skip property names (`.prop`) and parameter names (`$param`) from keyword scans.
-            if prev_sig_ch not in (".", "$"):
+            # Skip property names (`.prop`), parameter names (`$param`), and labels (`:Label`) from keyword scans.
+            if prev_sig_ch not in (".", "$", ":"):
                 tokens.append(cypher[start:i].upper())
             prev_sig_ch = cypher[i - 1]
             continue
         if seen_semi:
             has_multi = True
         seen_token = True
+        if ch in ("(", ")"):
+            tokens.append(ch)
         prev_sig_ch = ch
         i += 1
 
@@ -431,9 +478,15 @@ def validate_write_cypher(
     if has_multi:
         raise ValueError("multiple Cypher statements are not allowed")
     if not allow_admin:
-        for tok in tokens:
+        for idx, tok in enumerate(tokens):
             if tok in ADMIN_TOKENS:
                 raise ValueError(f"admin/file Cypher keyword {tok!r} blocked; set GRAPH_ALLOW_ADMIN=1 to allow")
+            if tok == "CREATE":
+                j = idx + 1
+                while j < len(tokens) and tokens[j] in ADMIN_CREATE_MODIFIERS:
+                    j += 1
+                if j < len(tokens) and tokens[j] in ADMIN_CREATE_TARGETS:
+                    raise ValueError(f"CREATE {tokens[j]} blocked; set GRAPH_ALLOW_ADMIN=1 to allow DDL/RBAC")
     return cleaned, validate_params(params)
 
 
@@ -468,7 +521,10 @@ class Neo4jHttpBackend:
     def __init__(self, env: Mapping[str, str], opener: Any = _NO_REDIRECT_OPENER) -> None:
         allow_insecure = env.get("GRAPH_ALLOW_INSECURE", "") == "1"
         self.base_url = validate_http_url(env.get("GRAPH_URL", ""), allow_insecure=allow_insecure)
-        self.database = validate_ident(env.get("GRAPH_DATABASE", "neo4j").strip() or "neo4j", "GRAPH_DATABASE")
+        db = env.get("GRAPH_DATABASE", "neo4j").strip() or "neo4j"
+        if not DB_NAME_RE.match(db) or ".." in db:
+            raise ValueError(f"invalid GRAPH_DATABASE: {db!r}")
+        self.database = db
         self.bearer = env.get("GRAPH_BEARER_TOKEN", "").strip()
         self.user = env.get("GRAPH_USER", "").strip()
         self.password = env.get("GRAPH_PASSWORD", "")
@@ -521,28 +577,36 @@ class Neo4jHttpBackend:
                 parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant) if raw else {}
         except urllib.error.HTTPError as exc:
             try:
-                detail = exc.read(1024).decode("utf-8", errors="replace")[:400]
+                # Redact across the full bounded buffer BEFORE slicing to prevent prefix leaks.
+                detail = redact_secrets(exc.read(4096).decode("utf-8", errors="replace"), extra=self._secrets)[:400]
             finally:
                 try:
                     exc.close()
                 except Exception:  # noqa: BLE001
                     pass
-            for s in self._secrets:
-                detail = detail.replace(s, "[REDACTED]")
             raise RuntimeError(f"Neo4j Query API failed (HTTP {exc.code}): {detail}") from None
         except urllib.error.URLError as exc:
-            msg = str(exc.reason)
-            for s in self._secrets:
-                msg = msg.replace(s, "[REDACTED]")
+            msg = redact_secrets(str(exc.reason), extra=self._secrets)[:400]
             raise RuntimeError(f"Neo4j Query API network error: {msg}") from None
         except (TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise RuntimeError(f"Neo4j Query API error: {exc}") from None
+            msg = redact_secrets(str(exc), extra=self._secrets)[:400]
+            raise RuntimeError(f"Neo4j Query API error: {msg}") from None
         if isinstance(parsed, dict) and parsed.get("errors"):
-            err = json.dumps(parsed["errors"])[:400]
-            for s in self._secrets:
-                err = err.replace(s, "[REDACTED]")
+            err = redact_secrets(json.dumps(parsed["errors"]), extra=self._secrets)[:400]
             raise RuntimeError(f"Neo4j Query API error: {err}")
         return parsed if isinstance(parsed, dict) else {}
+
+    def write_rows(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        resp = self._exec_v2(cypher, params, "Write")
+        data = resp.get("data") or {}
+        cols = [str(c) for c in (data.get("fields") or [])]
+        values = data.get("values") or []
+        return [
+            {cols[i]: _normalize_query_api_value(v) for i, v in enumerate(row)}
+            if cols and isinstance(row, list)
+            else {}
+            for row in values[: self.max_rows]
+        ]
 
     def query(self, cypher: str, params: dict[str, Any]) -> dict[str, Any]:
         resp = self._exec_v2(cypher, params, "Read")
@@ -645,8 +709,11 @@ class Neo4jHttpBackend:
             f"WHERE b <> a "
             f"WITH b, relationships(path)[-1] AS lastRel, length(path) AS depth, "
             f"CASE WHEN startNode(relationships(path)[-1]) = b THEN 'in' ELSE 'out' END AS dir "
-            f"RETURN labels(b) AS labels, properties(b) AS props, type(lastRel) AS relType, "
-            f"dir AS direction, depth, properties(lastRel) AS edgeProps "
+            f"ORDER BY depth ASC "
+            f"WITH b, head(collect({{rel: lastRel, depth: depth, dir: dir}})) AS best "
+            f"RETURN labels(b) AS labels, properties(b) AS props, type(best.rel) AS relType, "
+            f"best.dir AS direction, best.depth AS depth, properties(best.rel) AS edgeProps "
+            f"ORDER BY depth ASC "
             f"LIMIT $limit"
         )
         res = self._exec_v2(cypher, {"keyValue": key_value, "limit": limit}, "Read")
@@ -731,7 +798,10 @@ class BoltGraphBackend:
     def __init__(self, env: Mapping[str, str]) -> None:
         allow_insecure = env.get("GRAPH_ALLOW_INSECURE", "") == "1"
         self.url = validate_bolt_url(env.get("GRAPH_URL", ""), allow_insecure=allow_insecure)
-        self.database = env.get("GRAPH_DATABASE", "neo4j").strip() or "neo4j"
+        db = env.get("GRAPH_DATABASE", "neo4j").strip() or "neo4j"
+        if not DB_NAME_RE.match(db) or ".." in db:
+            raise ValueError(f"invalid GRAPH_DATABASE: {db!r}")
+        self.database = db
         user = env.get("GRAPH_USER", "").strip()
         password = env.get("GRAPH_PASSWORD", "")
         bearer = env.get("GRAPH_BEARER_TOKEN", "").strip()
@@ -753,10 +823,19 @@ class BoltGraphBackend:
     def close(self) -> None:
         self.driver.close()
 
+    def _wrap_query(self, cypher: str) -> Any:
+        try:
+            from neo4j import Query  # type: ignore[import-not-found]
+
+            return Query(cypher, timeout=self.timeout)
+        except ImportError:
+            return cypher
+
     def _run_read(self, cypher: str, params: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]], bool]:
+        q = self._wrap_query(cypher)
         with self.driver.session(database=self.database) as session:
             def _work(tx: Any) -> tuple[list[str], list[dict[str, Any]], bool]:
-                res = tx.run(cypher, params)
+                res = tx.run(q, params)
                 cols = list(res.keys())
                 rows: list[dict[str, Any]] = []
                 truncated = False
@@ -770,9 +849,10 @@ class BoltGraphBackend:
             return session.execute_read(_work)
 
     def _run_write(self, cypher: str, params: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        q = self._wrap_query(cypher)
         with self.driver.session(database=self.database) as session:
             def _work(tx: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-                res = tx.run(cypher, params)
+                res = tx.run(q, params)
                 cols = list(res.keys())
                 rows: list[dict[str, Any]] = []
                 for idx, rec in enumerate(res):
@@ -799,6 +879,10 @@ class BoltGraphBackend:
     def write(self, cypher: str, params: dict[str, Any]) -> dict[str, Any]:
         _, counters = self._run_write(cypher, params)
         return counters
+
+    def write_rows(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        rows, _ = self._run_write(cypher, params)
+        return rows
 
     def schema(self) -> dict[str, Any]:
         try:
@@ -884,8 +968,11 @@ class BoltGraphBackend:
             f"MATCH path = {pattern} WHERE b <> a "
             f"WITH b, relationships(path)[-1] AS lastRel, length(path) AS depth, "
             f"CASE WHEN startNode(relationships(path)[-1]) = b THEN 'in' ELSE 'out' END AS dir "
-            f"RETURN labels(b) AS labels, properties(b) AS props, type(lastRel) AS relType, "
-            f"dir AS direction, depth, properties(lastRel) AS edgeProps LIMIT $limit",
+            f"ORDER BY depth ASC "
+            f"WITH b, head(collect({{rel: lastRel, depth: depth, dir: dir}})) AS best "
+            f"RETURN labels(b) AS labels, properties(b) AS props, type(best.rel) AS relType, "
+            f"best.dir AS direction, best.depth AS depth, properties(best.rel) AS edgeProps "
+            f"ORDER BY depth ASC LIMIT $limit",
             {"keyValue": key_value, "limit": limit},
         )
         return [
@@ -1011,7 +1098,7 @@ class LocalGraphBackend:
         if not self.path.exists():
             return {"nodes": {}, "edges": [], "deliveries": {}, "events": []}
         raw = self.path.read_text(encoding="utf-8")
-        parsed = json.loads(raw) if raw.strip() else {}
+        parsed = json.loads(raw, parse_constant=_reject_json_constant) if raw.strip() else {}
         return {
             "nodes": dict(parsed.get("nodes") or {}),
             "edges": list(parsed.get("edges") or []),
@@ -1061,13 +1148,18 @@ class LocalGraphBackend:
 
     def upsert_node(self, label: str, key_field: str, key_value: Any, props: dict[str, Any]) -> dict[str, Any]:
         nid = _node_key(label, key_field, key_value)
+        cleaned = {k: v for k, v in props.items() if v is not None}
         with self.lock:
             existing = self.data["nodes"].get(nid)
             if existing is None:
-                node = {"labels": [label], "props": {**props, key_field: key_value}}
+                node = {"labels": [label], "props": {**cleaned, key_field: key_value}}
             else:
                 merged_props = dict(existing.get("props") or {})
-                merged_props.update(props)
+                for k, v in props.items():
+                    if v is None:
+                        merged_props.pop(k, None)
+                    else:
+                        merged_props[k] = v
                 merged_props[key_field] = key_value
                 lbls = list(existing.get("labels") or [])
                 if label not in lbls:
@@ -1090,6 +1182,7 @@ class LocalGraphBackend:
     ) -> dict[str, Any]:
         src = _node_key(from_label, from_key, from_value)
         dst = _node_key(to_label, to_key, to_value)
+        cleaned = {k: v for k, v in props.items() if v is not None}
         with self.lock:
             if src not in self.data["nodes"]:
                 self.data["nodes"][src] = {"labels": [from_label], "props": {from_key: from_value}}
@@ -1097,7 +1190,11 @@ class LocalGraphBackend:
                 self.data["nodes"][dst] = {"labels": [to_label], "props": {to_key: to_value}}
             for edge in self.data["edges"]:
                 if edge["from"] == src and edge["to"] == dst and edge["type"] == rel_type:
-                    edge["props"].update(props)
+                    for k, v in props.items():
+                        if v is None:
+                            edge["props"].pop(k, None)
+                        else:
+                            edge["props"][k] = v
                     self._save()
                     return {
                         "type": rel_type,
@@ -1105,10 +1202,10 @@ class LocalGraphBackend:
                         "toId": str(to_value),
                         "props": dict(edge["props"]),
                     }
-            new_edge = {"type": rel_type, "from": src, "to": dst, "props": dict(props)}
+            new_edge = {"type": rel_type, "from": src, "to": dst, "props": dict(cleaned)}
             self.data["edges"].append(new_edge)
             self._save()
-            return {"type": rel_type, "fromId": str(from_value), "toId": str(to_value), "props": dict(props)}
+            return {"type": rel_type, "fromId": str(from_value), "toId": str(to_value), "props": dict(cleaned)}
 
     def _adjacent(self, nid: str, rel_set: set[str], direction: str) -> list[tuple[str, str, str, dict[str, Any]]]:
         out: list[tuple[str, str, str, dict[str, Any]]] = []
@@ -1541,14 +1638,15 @@ class GraphMcpServer:
         params = raw_params if isinstance(raw_params, dict) else {}
 
         if method == "initialize":
-            proto = params.get("protocolVersion") or "2025-06-18"
+            raw_proto = params.get("protocolVersion")
+            proto = raw_proto if isinstance(raw_proto, str) and raw_proto.strip() else "2025-06-18"
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tinyjump-graph", "version": "1.0.0"},
+                    "serverInfo": {"name": "tinyjump-graph", "version": "1.0.1"},
                 },
             }
 
@@ -1561,16 +1659,19 @@ class GraphMcpServer:
         if method == "tools/call":
             tool_name = params.get("name", "")
             tool_args = params.get("arguments")
+            if tool_args is not None and not isinstance(tool_args, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "tool arguments must be an object"}],
+                        "isError": True,
+                    },
+                }
             try:
                 value = self.call_tool(tool_name, tool_args)
             except Exception as exc:  # noqa: BLE001
-                err_msg = str(exc)
-                for secret in (
-                    self.env.get("GRAPH_PASSWORD", ""),
-                    self.env.get("GRAPH_BEARER_TOKEN", ""),
-                ):
-                    if secret:
-                        err_msg = err_msg.replace(secret, "[REDACTED]")
+                err_msg = redact_secrets(str(exc), self.env)[:400]
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1595,13 +1696,38 @@ class GraphMcpServer:
 def main() -> int:
     server = GraphMcpServer()
     try:
-        for raw_line in sys.stdin:
+        while True:
+            raw_line = sys.stdin.readline(MAX_STDIN_LINE_BYTES + 1)
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_STDIN_LINE_BYTES and not raw_line.endswith("\n"):
+                while True:
+                    chunk = sys.stdin.readline(MAX_STDIN_LINE_BYTES)
+                    if not chunk or chunk.endswith("\n"):
+                        break
+                sys.stdout.write(
+                    json.dumps(
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "request too large"}},
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+                sys.stdout.flush()
+                continue
             line = raw_line.strip()
             if not line:
                 continue
             try:
                 msg = json.loads(line, parse_constant=_reject_json_constant)
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                sys.stdout.write(
+                    json.dumps(
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}},
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+                sys.stdout.flush()
                 continue
             if not isinstance(msg, dict):
                 continue
